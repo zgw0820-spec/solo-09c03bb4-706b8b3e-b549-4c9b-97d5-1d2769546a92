@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>热点存储桶在线迁移控制台 · GSB</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #ffffff; --ink: #0f172a; --muted: #64748b;
+    --line: #e2e8f0; --brand: #2563eb; --brand-d: #1d4ed8;
+    --ok: #16a34a; --ok-bg: #dcfce7; --warn: #d97706; --warn-bg: #fef3c7;
+    --bad: #dc2626; --bad-bg: #fee2e2; --new: #7c3aed; --new-bg: #ede9fe;
+    --old: #0891b2; --old-bg: #cffafe; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: #f1f5f9; color: var(--ink); font-size: 14px; }
+  header.top { background: linear-gradient(120deg, #0b1226, #1e3a8a); color: #fff; padding: 14px 22px;
+               display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  header.top h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: .5px; }
+  header.top .sub { color: #bfdbfe; font-size: 12px; }
+  .gw-badge { background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.25);
+              border-radius: 999px; padding: 3px 12px; font-family: var(--mono); font-size: 12px; }
+  .spacer { flex: 1; }
+  .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #bbf7d0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,.2); }
+  .dot.off { background: #ef4444; box-shadow: 0 0 0 3px rgba(239,68,68,.2); }
+  main { padding: 18px 22px 60px; max-width: 1500px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+          box-shadow: 0 1px 2px rgba(15,23,42,.05); }
+  .card .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  .card .value { font-size: 22px; font-weight: 700; font-family: var(--mono); }
+  .card .note { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; margin-bottom: 16px;
+           box-shadow: 0 1px 2px rgba(15,23,42,.05); overflow: hidden; }
+  .panel > .hd { padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .panel > .hd h2 { font-size: 15px; margin: 0; }
+  .panel > .bd { padding: 14px 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; background: #f8fafc; }
+  tr:hover td { background: #f8fafc; }
+  td.mono, .mono { font-family: var(--mono); font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .badge.old { background: var(--old-bg); color: #155e75; }
+  .badge.new { background: var(--new-bg); color: #5b21b6; }
+  .badge.state { background: #e2e8f0; color: #334155; }
+  .badge.mig { background: var(--warn-bg); color: #92400e; }
+  .badge.ok { background: var(--ok-bg); color: #166534; }
+  .badge.bad { background: var(--bad-bg); color: #991b1b; }
+  .progress { width: 130px; height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; }
+  .progress > i { display: block; height: 100%; background: linear-gradient(90deg, #f59e0b, #2563eb); border-radius: 999px; transition: width .4s; }
+  .progress.done > i { background: var(--ok); }
+  .pct { font-family: var(--mono); font-size: 12px; margin-left: 6px; }
+  button { font: inherit; font-size: 12px; border: 1px solid var(--line); background: #fff; color: var(--ink);
+           border-radius: 8px; padding: 5px 10px; cursor: pointer; transition: all .15s; white-space: nowrap; }
+  button:hover { border-color: var(--brand); color: var(--brand); }
+  button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  button.primary:hover { background: var(--brand-d); color: #fff; }
+  button.danger { color: var(--bad); border-color: #fecaca; }
+  button.danger:hover { background: var(--bad); color: #fff; border-color: var(--bad); }
+  button.violet { background: var(--new); border-color: var(--new); color: #fff; }
+  button.violet:hover { background: #6d28d9; color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } }
+  .toast-wrap { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
+  .toast { background: #0f172a; color: #fff; padding: 10px 14px; border-radius: 10px; font-size: 13px;
+           max-width: 420px; box-shadow: 0 8px 24px rgba(0,0,0,.25); animation: slide .2s; }
+  .toast.ok { background: #166534; } .toast.err { background: #991b1b; }
+  @keyframes slide { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .muted { color: var(--muted); }
+  .num { font-family: var(--mono); text-align: right; }
+  form.write-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; align-items: end; }
+  label.f { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  input, select { font: inherit; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+  input:focus, select:focus { outline: 2px solid rgba(37,99,235,.25); border-color: var(--brand); }
+  .report-banner { border-radius: 12px; padding: 12px 16px; margin-bottom: 16px; border: 1px solid; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  .report-banner.pass { background: var(--ok-bg); border-color: #86efac; color: #14532d; }
+  .report-banner.run { background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a; }
+  .report-banner .big { font-size: 16px; font-weight: 800; }
+  details.events summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+  .scroll { max-height: 340px; overflow: auto; }
+  .diff-ok { color: var(--ok); font-weight: 700; }
+  .diff-bad { color: var(--bad); font-weight: 700; }
+  .pill-count { background: #f1f5f9; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-family: var(--mono); }
+  .toolbar { display: flex; gap: 8px; align-items: center; }
+  .kbd { font-family: var(--mono); background: #f1f5f9; border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; font-size: 11px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>热点存储桶 · 在线拆库迁移控制台</h1>
+    <div class="sub">双目录网关 · 原库 → 新分片库 · 版号全局唯一 · 版序重放核对 · 消息按版号去重</div>
+  </div>
+  <span class="gw-badge" id="gwBadge">gateway: …</span>
+  <span class="spacer"></span>
+  <span class="live"><span class="dot" id="liveDot"></span><span id="liveText">自动刷新 2s</span></span>
+  <button onclick="refreshAll(true)">立即刷新</button>
+</header>
+
+<main>
+  <div id="reportBanner"></div>
+
+  <section class="cards" id="statCards"></section>
+
+  <section class="panel">
+    <div class="hd">
+      <h2>存储桶总览</h2>
+      <span class="muted" style="font-size:12px">迁移期间写入仍由原库受理；切换瞬间网关等待屏障，无请求报错</span>
+      <span class="spacer" style="flex:1"></span>
+      <button onclick="globalReconcile()">全局核对（跨库版号 + 队列）</button>
+    </div>
+    <div class="bd" style="padding:0">
+      <table>
+        <thead>
+          <tr>
+            <th>桶</th><th>所在库 / 分片</th><th>迁移状态与进度</th>
+            <th class="num">现存对象</th><th class="num">在用块去重字节</th>
+            <th class="num">失败数</th><th class="num">核对差额</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="bucketRows"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel">
+      <div class="hd"><h2 id="detailTitle">桶详情</h2>
+        <span class="toolbar" style="flex:1"></span>
+        <button onclick="loadDetail(selectedBucket)">刷新详情</button>
+      </div>
+      <div class="bd">
+        <div id="detailBody" class="muted">在上方选择一个桶查看对象、共享块引用与版号事件。</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="hd"><h2>写入 / 删除试探</h2><span class="muted" style="font-size:12px">带请求号；同号重试返回原版号且不改状态</span></div>
+      <div class="bd">
+        <form class="write-form" onsubmit="return doWrite(event)">
+          <label class="f">桶
+            <select id="wBucket"></select>
+          </label>
+          <label class="f">操作
+            <select id="wOp"><option value="put">put 写入</option><option value="delete">delete 删除</option></select>
+          </label>
+          <label class="f">对象路径 <input id="wPath" value="/manual/probe.txt" /></label>
+          <label class="f">块摘要 <input id="wDigest" value="blk-manual-001" /></label>
+          <label class="f">字节数 <input id="wBytes" type="number" min="0" value="256" /></label>
+          <label class="f">请求号（留空自动） <input id="wReq" placeholder="uuid / req_…" /></label>
+          <button class="primary" type="submit">发送</button>
+        </form>
+        <pre id="writeOut" class="mono" style="margin:12px 0 0; background:#0f172a; color:#bbf7d0; padding:10px 12px; border-radius:8px; font-size:12px; min-height:42px; white-space:pre-wrap; word-break:break-all;">// 响应将显示在这里</pre>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="hd"><h2>消息队列通知（按版号去重，版序排列）</h2>
+      <span class="spacer" style="flex:1"></span>
+      <span class="pill-count" id="mqCount">–</span>
+      <select id="mqBucket" onchange="loadMq()" style="font-size:12px;padding:4px 8px">
+        <option value="">全部桶</option>
+      </select>
+      <button onclick="loadMq()">刷新队列</button>
+    </div>
+    <div class="bd scroll" style="padding:0">
+      <table>
+        <thead><tr><th class="num">版号</th><th>桶</th><th>操作</th><th>路径</th><th>块摘要</th><th class="num">字节</th><th>请求号</th></tr></thead>
+        <tbody id="mqRows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="hd"><h2>全局核对结果</h2></div>
+    <div class="bd"><pre id="globalRecon" class="mono" style="margin:0; white-space:pre-wrap; font-size:12px;">点击“全局核对”执行跨库版号唯一性、连续性与逐桶版序重放校验。</pre></div>
+  </section>
+</main>
+
+<div class="toast-wrap" id="toasts"></div>
+
+<script>
+const API = location.origin;
+let overviewData = null;
+let selectedBucket = null;
+let detailTimer = null;
+
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024*1024) return (n/1024).toFixed(1) + ' KiB';
+  return (n/1024/1024).toFixed(2) + ' MiB';
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function toast(msg, kind='') {
+  const w = document.getElementById('toasts');
+  const t = document.createElement('div');
+  t.className = 'toast ' + kind; t.textContent = msg;
+  w.appendChild(t);
+  setTimeout(() => t.remove(), 5200);
+}
+async function api(path, opts) {
+  const r = await fetch(API + path, opts);
+  let j = null;
+  try { j = await r.json(); } catch {}
+  return { status: r.status, ok: r.ok, json: j };
+}
+
+function phaseLabel(m) {
+  if (!m) return '';
+  const map = { backfill:'回填中', catchup:'追平中', ready:'待切换', cutting:'切换屏障',
+    failed:'迁移失败·原库续接', done:'已切新库', 'rolled-back':'已回退原库' };
+  return map[m.phase] || m.phase;
+}
+
+function renderCards(o) {
+  const u = o.upstreams;
+  const cards = [
+    { label:'当前网关实例', value: o.gateway.toUpperCase(), note: o.peer ? `对端 ${o.peer.toUpperCase()} 指标已聚合 · 双网关对等` : '双网关无状态对等，请求按桶路由' },
+    { label:'原库版号高水位 seq', value: u.old_db.seq || 0, note: u.old_db.ok ? '原库在线 · 全局版号权威' : '原库不可达' },
+    { label:'新分片库', value: (u.new_db.shardCount||4) + ' 分片', note: u.new_db.ok ? '新库在线 · 按桶哈希落片' : '新库不可达' },
+    { label:'消息队列存量', value: u.mq.stored ?? 0, note: u.mq.ok ? '按版号去重持久化' : 'MQ 不可达' },
+    { label:'双网关累计生效写入', value: o.metrics.applied, note: `集群请求 ${o.metrics.requests} · 同号重试去重 ${o.metrics.dedup}` },
+    { label:'业务拒收 / 系统错误', value: `${o.metrics.rejected} / ${o.metrics.errors}`, note: '删缺失对象等拒收不发版号不通知' },
+  ];
+  document.getElementById('statCards').innerHTML = cards.map(c => `
+    <div class="card"><div class="label">${c.label}</div>
+      <div class="value">${esc(c.value)}</div><div class="note">${esc(c.note)}</div></div>`).join('');
+  document.getElementById('gwBadge').textContent = 'gateway-' + o.gateway + ' · uptime ' + o.uptime_s + 's';
+  const allUp = u.old_db.ok && u.new_db.ok && u.mq.ok;
+  document.getElementById('liveDot').className = 'dot' + (allUp ? '' : ' off');
+  document.getElementById('liveText').textContent = allUp ? '全部上游在线 · 2s 自动刷新' : '部分上游不可达';
+}
+
+function renderReport(o) {
+  const el = document.getElementById('reportBanner');
+  const r = o.stress_report;
+  if (!r) { el.innerHTML = ''; return; }
+  const passed = r.passed === true;
+  const running = r.status === 'steady' || r.status === 'running';
+  const cls = passed ? 'pass' : (running ? 'run' : 'run');
+  const title = passed ? '✅ 内置并发压测场景全部通过（迁移故障 / 回退 / 切库，零请求报错，核对差额 0）'
+    : (running ? '⏳ 压测端持续并发读写中（场景已完成首轮）' : '⚠️ 压测报告存在异常');
+  const s = r.summary || {};
+  el.className = 'report-banner ' + cls;
+  el.innerHTML = `<span class="big">${title}</span>
+    <span class="mono" style="font-size:12px">结束：${esc(r.finishedAt || r.finished_at || '—')}</span>
+    <span class="pill-count">系统错误 ${s.systemErrors ?? '—'}</span>
+    <span class="pill-count">业务拒收 ${s.expectedRejections ?? '—'}</span>
+    <span class="pill-count">总操作 ${s.totalOps ?? '—'}</span>
+    <span class="pill-count">核对差额 ${s.reconDiff ?? '—'}</span>
+    <button onclick="showFullReport()" style="margin-left:auto">查看完整报告</button>`;
+}
+
+function renderBuckets(o) {
+  const tb = document.getElementById('bucketRows');
+  const opts = document.getElementById('wBucket');
+  const mqSel = document.getElementById('mqBucket');
+  if (!selectedBucket && o.buckets.length) selectedBucket = o.buckets[0].bucket;
+  opts.innerHTML = o.buckets.map(b => `<option value="${esc(b.bucket)}">${esc(b.bucket)}</option>`).join('');
+  const curMq = mqSel.value;
+  mqSel.innerHTML = '<option value="">全部桶</option>' + o.buckets.map(b => `<option value="${esc(b.bucket)}">${esc(b.bucket)}</option>`).join('');
+  mqSel.value = curMq;
+
+  tb.innerHTML = o.buckets.map(b => {
+    const onNew = b.location === 'new';
+    const m = b.migration;
+    let locBadge = onNew
+      ? `<span class="badge new">新分片库${b.shard != null ? ' · shard-' + b.shard : ''}</span>`
+      : `<span class="badge old">原库</span>`;
+    if (onNew && b.old_cleared) locBadge += ` <span class="badge ok">旧记录已清</span>`;
+    if (onNew && !b.old_cleared) locBadge += ` <span class="badge bad">旧记录残留</span>`;
+
+    let prog;
+    if (b.state === 'serving-new') {
+      prog = `<span class="progress done"><i style="width:100%"></i></span><span class="pct">100%</span>
+              <div style="margin-top:3px"><span class="badge ok">已切换承载</span></div>`;
+    } else if (b.state === 'migrating' || b.state === 'cutting') {
+      const pct = Math.round((b.progress || 0) * 100);
+      prog = `<span class="progress"><i style="width:${pct}%"></i></span><span class="pct">${pct}%</span>
+              <div style="margin-top:3px"><span class="badge mig">${esc(phaseLabel(m))}</span>
+              <span class="muted mono" style="font-size:11px">${m?.copied ?? 0}/${m?.total ?? '?'}</span></div>`;
+    } else if (m && (m.phase === 'failed' || m.phase === 'rolled-back')) {
+      prog = `<span class="progress"><i style="width:${Math.round((m.progress||0)*100)}%"></i></span><span class="pct">${Math.round((m.progress||0)*100)}%</span>
+              <div style="margin-top:3px"><span class="badge ${m.phase==='failed'?'bad':'state'}">${esc(phaseLabel(m))}</span></div>`;
+    } else {
+      prog = `<span class="muted" style="font-size:12px">未迁移 · 原库受理</span>`;
+    }
+
+    const fail = b.failures || 0;
+    const diff = b.reconcile ? b.reconcile.diffCount : '—';
+    const diffHtml = b.reconcile
+      ? (b.reconcile.ok ? `<span class="diff-ok">0 ✓</span>` : `<span class="diff-bad">${diff}</span>`)
+      : `<span class="muted">未核对</span>`;
+
+    const canMigrate = b.state === 'serving-old' && !(m && m.phase === 'failed');
+    const isMigrating = b.state === 'migrating';
+    const canCut = isMigrating && (m?.caught_up || m?.phase === 'ready' || m?.phase === 'backfill');
+    const canRollback = (b.state === 'migrating' || (b.state === 'serving-old' && m && (m.phase === 'failed' || m.phase === 'rolled-back' || m.phase === 'backfill')));
+
+    return `<tr style="${b.bucket===selectedBucket?'background:#eff6ff':''}">
+      <td><a href="#" onclick="selectBucket('${esc(b.bucket)}');return false;" style="font-weight:700;text-decoration:none;color:var(--brand)">${esc(b.bucket)}</a></td>
+      <td>${locBadge}</td>
+      <td>${prog}</td>
+      <td class="num">${b.objects}</td>
+      <td class="num mono">${fmtBytes(b.dedup_bytes)}</td>
+      <td class="num ${fail? 'diff-bad':''}">${fail}</td>
+      <td class="num">${diffHtml}</td>
+      <td><div class="row-actions">
+        <button class="primary" onclick="migrate('${esc(b.bucket)}')" ${b.state!=='serving-old'?'disabled':''}>迁出</button>
+        <button class="violet" onclick="cutover('${esc(b.bucket)}')" ${!canCut?'disabled':''} title="回填追平后切换到新分片库">切换</button>
+        <button class="danger" onclick="rollback('${esc(b.bucket)}')" ${b.state==='serving-new'?'disabled':''}>回退</button>
+        <button onclick="reconcileOne('${esc(b.bucket)}')">核对</button>
+      </div></td>
+    </tr>`;
+  }).join('');
+}
+
+async function refreshAll(manual) {
+  try {
+    const r = await api('/api/overview');
+    if (!r.ok) throw new Error('overview HTTP ' + r.status);
+    overviewData = r.json;
+    renderCards(overviewData);
+    renderReport(overviewData);
+    renderBuckets(overviewData);
+    if (selectedBucket) loadDetail(selectedBucket, true);
+    loadMq(true);
+  } catch (e) {
+    document.getElementById('liveDot').className = 'dot off';
+    document.getElementById('liveText').textContent = '网关不可达: ' + e.message;
+  }
+}
+
+function selectBucket(b) {
+  selectedBucket = b;
+  document.getElementById('wBucket').value = b;
+  document.getElementById('detailTitle').textContent = `桶详情 · ${b}`;
+  renderBuckets(overviewData);
+  loadDetail(b);
+}
+
+async function loadDetail(b, silent) {
+  if (!b) return;
+  const el = document.getElementById('detailBody');
+  if (!silent) el.innerHTML = '<span class="muted">加载中…</span>';
+  try {
+    const r = await api(`/api/buckets/${encodeURIComponent(b)}`);
+    if (!r.ok) throw new Error(r.json?.message || r.status);
+    const d = r.json;
+    const st = d.state || {};
+    const objs = st.objects || [];
+    const blocks = st.refs || [];
+    const evs = d.recent_events || [];
+    const rec = d.reconcile;
+    el.innerHTML = `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <span class="badge ${d.routing.location==='new'?'new':'old'}">${d.routing.location==='new'?'新分片库':'原库'}</span>
+        <span class="badge state">state=${esc(d.routing.state)}</span>
+        ${rec ? (rec.ok ? '<span class="badge ok">重放核对一致</span>' : `<span class="badge bad">差额 ${rec.diffCount}</span>`) : '<span class="badge state">尚未核对</span>'}
+        <span class="muted mono" style="font-size:12px">fingerprint ${esc((st.fingerprint||'').slice(0,16))}</span>
+      </div>
+      <div class="scroll" style="margin-bottom:14px">
+        <table><thead><tr><th>对象路径</th><th>块摘要</th><th class="num">字节</th><th class="num">版号</th></tr></thead>
+        <tbody>${objs.map(o => `<tr><td class="mono">${esc(o.path)}</td><td class="mono">${esc(o.digest)}</td>
+          <td class="num">${o.bytes}</td><td class="num">${o.version}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">无现存对象</td></tr>'}</tbody></table>
+      </div>
+      <h3 style="font-size:13px;margin:14px 0 6px">同桶块存活引用（去重 ${fmtBytes(st.dedup_bytes)}）</h3>
+      <div class="scroll" style="margin-bottom:14px">
+        <table><thead><tr><th>块摘要</th><th class="num">存活引用数</th><th class="num">块字节</th><th class="num">去重贡献</th></tr></thead>
+        <tbody>${blocks.map(k => `<tr><td class="mono">${esc(k.digest)}</td><td class="num">${k.refs}</td>
+          <td class="num">${k.bytes}</td><td class="num mono">${fmtBytes(k.bytes*Math.max(1,k.refs>0?1:0))}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">无在用块</td></tr>'}</tbody></table>
+      </div>
+      <details class="events" open><summary>最近版号事件（倒序，共 ${st.event_count||evs.length} 条）</summary>
+        <div class="scroll"><table><thead><tr><th class="num">版号</th><th>操作</th><th>路径</th><th>摘要</th><th>请求号</th></tr></thead>
+        <tbody>${evs.map(e => `<tr><td class="num mono">${e.version}</td><td>${e.op}</td>
+          <td class="mono">${esc(e.path)}</td><td class="mono">${esc(e.digest||'')}</td>
+          <td class="mono" style="font-size:11px">${esc(e.request_id)}</td></tr>`).join('')}</tbody></table></div>
+      </details>`;
+  } catch (e) {
+    el.innerHTML = `<span class="diff-bad">详情加载失败：${esc(e.message)}</span>`;
+  }
+}
+
+async function loadMq(silent) {
+  const b = document.getElementById('mqBucket')?.value || '';
+  try {
+    const r = await api(`/api/mq/messages?limit=80${b ? '&bucket=' + encodeURIComponent(b) : ''}`);
+    const msgs = r.json?.messages || [];
+    document.getElementById('mqCount').textContent = (r.json?.total ?? msgs.length) + ' 条';
+    document.getElementById('mqRows').innerHTML = msgs.slice().reverse().map(m => `
+      <tr><td class="num mono">${m.version}</td><td>${m.bucket}</td>
+        <td><span class="badge ${m.op==='delete'?'bad':'ok'}">${m.op}</span></td>
+        <td class="mono">${esc(m.path)}</td><td class="mono">${esc(m.digest||'')}</td>
+        <td class="num">${m.bytes||''}</td><td class="mono" style="font-size:11px">${esc(m.request_id)}</td></tr>`).join('')
+      || '<tr><td colspan="7" class="muted">暂无消息</td></tr>';
+  } catch (e) { if (!silent) toast('队列加载失败: ' + e.message, 'err'); }
+}
+
+async function migrate(b) {
+  if (!confirm(`开始将桶「${b}」在线迁出到新分片库？\n回填期间写入仍走原库，可随时回退。`)) return;
+  toast(`桶 ${b} 迁移已启动（回填中）…`);
+  const r = await api(`/api/buckets/${encodeURIComponent(b)}/migrate`, { method:'POST', headers:{'content-type':'application/json'}, body:'{}' });
+  if (r.ok || r.status === 202) toast(`迁移已启动：${b}`, 'ok'); else toast('迁移启动失败: ' + (r.json?.message||r.status), 'err');
+  refreshAll();
+}
+async function cutover(b) {
+  if (!confirm(`确认将桶「${b}」切换到新分片库承载？\n切换后将清除原库中该桶的旧记录。`)) return;
+  toast(`桶 ${b} 切换中（屏障 + 最终追平 + 清旧）…`);
+  const r = await api(`/api/buckets/${encodeURIComponent(b)}/cutover`, { method:'POST' });
+  if (r.ok) toast(`桶 ${b} 已切到新分片库，旧记录清理：${r.json.old_purged?'完成':'见报告'}`, 'ok');
+  else toast('切换失败: ' + (r.json?.message||r.status), 'err');
+  refreshAll(); loadDetail(b);
+}
+async function rollback(b) {
+  if (!confirm(`将桶「${b}」回退到原库服务？\n新分片库中的回填副本将被丢弃，原库已确认变更不丢。`)) return;
+  const r = await api(`/api/buckets/${encodeURIComponent(b)}/rollback`, { method:'POST' });
+  if (r.ok) toast(`桶 ${b} 已回退原库`, 'ok'); else toast('回退失败: ' + (r.json?.message||r.status), 'err');
+  refreshAll(); loadDetail(b);
+}
+async function reconcileOne(b) {
+  toast(`正在按版号顺序重放核对 ${b} …`);
+  const r = await api(`/api/buckets/${encodeURIComponent(b)}/reconcile`);
+  if (r.json?.ok) toast(`${b} 核对一致：${r.json.checks.events} 事件 / ${r.json.checks.objects_actual} 对象 / 队列 ${r.json.checks.mq_messages}`, 'ok');
+  else toast(`${b} 核对差额 ${r.json?.diffCount}：${JSON.stringify((r.json?.differences||[]).slice(0,3))}`, 'err');
+  refreshAll(); loadDetail(b);
+}
+async function globalReconcile() {
+  const el = document.getElementById('globalRecon');
+  el.textContent = '正在执行全局核对…';
+  const r = await api('/api/reconcile');
+  el.textContent = JSON.stringify(r.json, null, 2);
+  toast(r.json?.ok ? '全局核对通过：跨库版号唯一、连续、重放一致' : `全局核对发现 ${r.json?.diffCount} 项差额`, r.json?.ok ? 'ok' : 'err');
+  refreshAll();
+}
+async function doWrite(ev) {
+  ev.preventDefault();
+  const b = document.getElementById('wBucket').value;
+  const op = document.getElementById('wOp').value;
+  const path = document.getElementById('wPath').value;
+  const digest = document.getElementById('wDigest').value;
+  const bytes = Number(document.getElementById('wBytes').value);
+  let reqId = document.getElementById('wReq').value.trim();
+  if (!reqId) { reqId = 'manual_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,8); document.getElementById('wReq').value = reqId; }
+  const payload = { request_id: reqId, op, path, ...(op==='put' ? { digest, bytes } : {}) };
+  const out = document.getElementById('writeOut');
+  out.textContent = `→ POST /api/buckets/${b}/write\n${JSON.stringify(payload, null, 2)}\n…`;
+  const r = await api(`/api/buckets/${encodeURIComponent(b)}/write`, {
+    method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(payload),
+  });
+  out.textContent = `← HTTP ${r.status}\n${JSON.stringify(r.json, null, 2)}`;
+  if (r.ok) toast(`写入生效：版号 ${r.json.version}（${r.json.gateway}）`, 'ok');
+  else toast(`请求未生效：${r.json?.code || r.status}`, 'err');
+  refreshAll(); loadDetail(b, true);
+  return false;
+}
+function showFullReport() {
+  api('/api/stress-report').then(r => {
+    const w = window.open('', '_blank');
+    w.document.write('<pre style="font:12px monospace;padding:16px;white-space:pre-wrap">' +
+      esc(JSON.stringify(r.json, null, 2)) + '</pre>');
+  });
+}
+
+document.getElementById('wBucket').addEventListener('change', e => { selectedBucket = e.target.value; loadDetail(selectedBucket); renderBuckets(overviewData); });
+refreshAll();
+setInterval(() => refreshAll(true), 2000);
+setInterval(() => { if (selectedBucket) loadDetail(selectedBucket, true); }, 4000);
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+node_modules/
+.git/
+.gitignore
+data/
+reports/
+*.log
+npm-debug.log*
+.DS_Store
+scripts/local-data/

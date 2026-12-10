@@ -1,0 +1,23 @@
+{
+  "name": "gsb-hot-bucket-migration",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Online hot-bucket migration between original DB and new sharded DB with dual gateways, version-ordered replay and a concurrent stress client",
+  "type": "commonjs",
+  "main": "services/gateway/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start:old": "node services/olddb/server.js",
+    "start:new": "node services/newdb/server.js",
+    "start:mq": "node services/mq/server.js",
+    "start:gw-a": "GATEWAY_ID=a PORT=8081 node services/gateway/server.js",
+    "start:gw-b": "GATEWAY_ID=b PORT=8082 node services/gateway/server.js",
+    "stress": "node services/stress/client.js",
+    "local:up": "bash scripts/local-up.sh",
+    "local:down": "bash scripts/local-down.sh",
+    "check": "bash scripts/check.sh"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,191 @@
+# GSB hot-bucket online migration stack — exactly six independent containers:
+#   gateway-a, gateway-b (two directory gateways)
+#   old-db               (original database + global version authority + routing)
+#   new-db               (new sharded database, 4 internal shards)
+#   mq                   (durable version-dedup notification queue)
+#   stress               (concurrent dual-gateway load + migration drama)
+#
+# Usage:
+#   docker compose up --build
+#   console: http://localhost:8081 (gateway-a) and http://localhost:8082 (gateway-b)
+#   stress report: docker compose logs -f stress   (look for STRESS_SCENARIO_PASS)
+
+services:
+  old-db:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-migration:latest
+    container_name: gsb-old-db
+    command: ["node", "services/olddb/server.js"]
+    environment:
+      OLDDB_URL: http://old-db:9101
+      NEWDB_URL: http://new-db:9102
+      MQ_URL: http://mq:9200
+      GATEWAY_ID: old
+      PORT: "9101"
+      DATA_DIR: /data
+    ports:
+      - "${OLDDB_PORT:-9101}:9101"
+    volumes:
+      - old-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9101/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 8s
+    networks: [gsb-net]
+    restart: unless-stopped
+
+  new-db:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-migration:latest
+    container_name: gsb-new-db
+    command: ["node", "services/newdb/server.js"]
+    environment:
+      OLDDB_URL: http://old-db:9101
+      NEWDB_URL: http://new-db:9102
+      MQ_URL: http://mq:9200
+      PORT: "9102"
+      DATA_DIR: /data
+      SHARD_COUNT: "4"
+    ports:
+      - "${NEWDB_PORT:-9102}:9102"
+    volumes:
+      - new-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9102/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 8s
+    networks: [gsb-net]
+    restart: unless-stopped
+
+  mq:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-migration:latest
+    container_name: gsb-mq
+    command: ["node", "services/mq/server.js"]
+    environment:
+      PORT: "9200"
+      DATA_DIR: /data
+    ports:
+      - "${MQ_PORT:-9200}:9200"
+    volumes:
+      - mq-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9200/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 8s
+    networks: [gsb-net]
+    restart: unless-stopped
+
+  gateway-a:
+    image: gsb-migration:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-gateway-a
+    command: ["node", "services/gateway/server.js"]
+    environment:
+      OLDDB_URL: http://old-db:9101
+      NEWDB_URL: http://new-db:9102
+      MQ_URL: http://mq:9200
+      GATEWAY_ID: a
+      PORT: "8080"
+      PEER_URL: http://gateway-b:8080
+      WEB_DIR: /app/web
+      REPORT_FILE: /reports/stress-report.json
+      SHARD_COUNT: "4"
+    ports:
+      - "${GW_A_PORT:-8081}:8080"
+    volumes:
+      - reports:/reports:ro
+    depends_on:
+      old-db: { condition: service_healthy }
+      new-db: { condition: service_healthy }
+      mq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 8s
+    networks: [gsb-net]
+    restart: unless-stopped
+
+  gateway-b:
+    image: gsb-migration:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-gateway-b
+    command: ["node", "services/gateway/server.js"]
+    environment:
+      OLDDB_URL: http://old-db:9101
+      NEWDB_URL: http://new-db:9102
+      MQ_URL: http://mq:9200
+      GATEWAY_ID: b
+      PORT: "8080"
+      PEER_URL: http://gateway-a:8080
+      WEB_DIR: /app/web
+      REPORT_FILE: /reports/stress-report.json
+      SHARD_COUNT: "4"
+    ports:
+      - "${GW_B_PORT:-8082}:8080"
+    volumes:
+      - reports:/reports:ro
+    depends_on:
+      old-db: { condition: service_healthy }
+      new-db: { condition: service_healthy }
+      mq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 8s
+    networks: [gsb-net]
+    restart: unless-stopped
+
+  stress:
+    image: gsb-migration:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gsb-stress
+    command: ["node", "services/stress/client.js"]
+    environment:
+      GATEWAYS: "http://gateway-a:8080,http://gateway-b:8080"
+      OLDDB_URL: http://old-db:9101
+      NEWDB_URL: http://new-db:9102
+      BUCKETS: "imgs,docs,video,archive"
+      WORKERS: "${STRESS_WORKERS:-8}"
+      READ_WORKERS: "${STRESS_READ_WORKERS:-4}"
+      RUN_MODE: "${STRESS_RUN_MODE:-forever}"
+      REPORT_FILE: /reports/stress-report.json
+    volumes:
+      - reports:/reports
+    depends_on:
+      gateway-a: { condition: service_healthy }
+      gateway-b: { condition: service_healthy }
+    networks: [gsb-net]
+    restart: "no"
+
+volumes:
+  old-data:
+  new-data:
+  mq-data:
+  reports:
+
+networks:
+  gsb-net:
+    driver: bridge

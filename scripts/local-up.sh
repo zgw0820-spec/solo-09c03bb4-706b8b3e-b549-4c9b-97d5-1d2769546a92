@@ -34,20 +34,26 @@ start_svc() {
 COMMON_OLD="OLDDB_URL=http://127.0.0.1:9101 NEWDB_URL=http://127.0.0.1:9102 MQ_URL=http://127.0.0.1:9200"
 
 start_svc old-db services/olddb/server.js \
-  PORT=9101 HOST=127.0.0.1 DATA_DIR="$DATA/old" MQ_URL=http://127.0.0.1:9200
+  PORT=9101 HOST=127.0.0.1 DATA_DIR="$DATA/old" MQ_URL=http://127.0.0.1:9200 \
+  SERVICE_ROLE=old-db SERVICE_NAME=gsb-old-db
 start_svc new-db services/newdb/server.js \
   PORT=9102 HOST=127.0.0.1 DATA_DIR="$DATA/new" SHARD_COUNT=4 \
-  OLDDB_URL=http://127.0.0.1:9101 MQ_URL=http://127.0.0.1:9200
+  OLDDB_URL=http://127.0.0.1:9101 MQ_URL=http://127.0.0.1:9200 \
+  SERVICE_ROLE=new-db SERVICE_NAME=gsb-new-db
 start_svc mq services/mq/server.js \
-  PORT=9200 HOST=127.0.0.1 DATA_DIR="$DATA/mq"
+  PORT=9200 HOST=127.0.0.1 DATA_DIR="$DATA/mq" \
+  OLDDB_URL=http://127.0.0.1:9101 \
+  SERVICE_ROLE=mq SERVICE_NAME=gsb-mq
 start_svc gateway-a services/gateway/server.js \
-  GATEWAY_ID=a PORT=8081 HOST=127.0.0.1 PEER_URL=http://127.0.0.1:8082 WEB_DIR="$ROOT/web" \
+  GATEWAY_ID=a PORT=8081 HOST=127.0.0.1 PEER_URL=http://127.0.0.1:8082 SELF_URL=http://127.0.0.1:8081 WEB_DIR="$ROOT/web" \
   OLDDB_URL=http://127.0.0.1:9101 NEWDB_URL=http://127.0.0.1:9102 MQ_URL=http://127.0.0.1:9200 \
-  REPORT_FILE="$DATA/reports/stress-report.json"
+  REPORT_FILE="$DATA/reports/stress-report.json" \
+  SERVICE_ROLE=gateway-a SERVICE_NAME=gsb-gateway-a
 start_svc gateway-b services/gateway/server.js \
-  GATEWAY_ID=b PORT=8082 HOST=127.0.0.1 PEER_URL=http://127.0.0.1:8081 WEB_DIR="$ROOT/web" \
+  GATEWAY_ID=b PORT=8082 HOST=127.0.0.1 PEER_URL=http://127.0.0.1:8081 SELF_URL=http://127.0.0.1:8082 WEB_DIR="$ROOT/web" \
   OLDDB_URL=http://127.0.0.1:9101 NEWDB_URL=http://127.0.0.1:9102 MQ_URL=http://127.0.0.1:9200 \
-  REPORT_FILE="$DATA/reports/stress-report.json"
+  REPORT_FILE="$DATA/reports/stress-report.json" \
+  SERVICE_ROLE=gateway-b SERVICE_NAME=gsb-gateway-b
 
 echo
 echo "Waiting for health..."

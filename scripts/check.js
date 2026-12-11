@@ -147,6 +147,36 @@ async function main() {
   const mq = await req('GET', '/api/mq/stats');
   assert('MQ dedup report available', mq.ok && mq.json.uniqueVersions > 0, mq.json);
 
+  // ---- Ops observability: five processes with PID / latency histograms ----
+  const procs = await req('GET', '/api/processes');
+  assert('topology lists exactly five processes', procs.ok && Array.isArray(procs.json.processes) && procs.json.processes.length === 5,
+    procs.json?.processes?.map((p) => p.role));
+  const expectedRoles = ['gateway-a', 'gateway-b', 'old-db', 'new-db', 'mq'];
+  assert('five roles present (dual GW + old/new DB + MQ)',
+    expectedRoles.every((r) => procs.json.processes.some((p) => p.role === r)),
+    procs.json.processes.map((p) => p.role));
+  assert('all five processes alive with PID + host identity + histograms',
+    procs.json.processes.every((p) => p.alive && Number.isInteger(p.pid) && p.pid > 0 && p.hostname &&
+      p.info?.hist?.persist && p.info?.hist?.health && p.info?.hist?.alloc),
+    procs.json.processes.map((p) => ({ role: p.role, alive: p.alive, pid: p.pid, host: p.hostname })));
+  const optGet = await req('GET', '/api/optimization');
+  assert('optimization status endpoint reports a mode and thresholds',
+    optGet.ok && ['baseline', 'optimized'].includes(optGet.json.mode) && optGet.json.thresholds?.writeReductionPct === 65,
+    { mode: optGet.json.mode, thresholds: optGet.json.thresholds });
+
+  // Online switch back to baseline (default): no restart, PIDs stable, convergence.
+  const beforePids = Object.fromEntries(procs.json.processes.map((p) => [p.role, `${p.pid}@${p.hostname}`]));
+  const reset = await req('POST', '/api/optimization/mode', { mode: 'baseline' });
+  assert('switch to baseline accepted with PID stability',
+    reset.ok && reset.json.mode === 'baseline' && reset.json.pid_stable === true, reset.json);
+  await waitFor(async () => {
+    const p = await req('GET', '/api/processes');
+    return p.json.processes.every((x) => x.opt_mode === 'baseline');
+  }, 'all five processes converge to baseline', 15000);
+  const after = await req('GET', '/api/processes');
+  const afterPids = Object.fromEntries(after.json.processes.map((p) => [p.role, `${p.pid}@${p.hostname}`]));
+  assert('five PIDs unchanged after mode switch', JSON.stringify(beforePids) === JSON.stringify(afterPids), { beforePids, afterPids });
+
   console.log(failures === 0 ? '\nCHECK_ALL_PASS' : `\nCHECK_FAILED: ${failures} assertion(s)`);
   process.exit(failures === 0 ? 0 : 1);
 }

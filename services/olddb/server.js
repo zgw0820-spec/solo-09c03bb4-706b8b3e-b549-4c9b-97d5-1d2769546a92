@@ -18,11 +18,17 @@ const http = require('http');
 const { URL } = require('url');
 const path = require('path');
 const core = require('../lib/core');
+const { runtime, instrumentRequest, handleInternalControl, timeStage } = require('../lib/runtime');
 
 const {
-  DurableLog, createBucketState, applyEvent, bucketStats, normalizeWrite,
+  DurableLog, createBucketState, applyEvent, applyEventOrdered, replayEventsFast,
+  bucketStats, bucketObjects, buildBenchSeedEvents, normalizeWrite,
   httpError, sendJson, readJson, httpJson, makeLogger, sleep, nowIso,
+  stateFingerprint,
 } = core;
+
+runtime.role = 'old-db';
+runtime.serviceName = process.env.SERVICE_NAME || 'gsb-old-db';
 
 const log = makeLogger('old-db');
 const PORT = Number(process.env.PORT || 9101);
@@ -63,10 +69,11 @@ function seedEvents() {
 class OldDb {
   constructor(dataDir) {
     this.file = path.join(dataDir, 'olddb.jsonl');
-    this.journal = new DurableLog(this.file);
+    this.journal = new DurableLog(this.file, { groupCommit: runtime.optMode === 'optimized' });
     this.buckets = new Map(); // bucket -> BucketState
     this.routing = new Map(); // bucket -> routing record
     this.allocKeys = new Map(); // alloc key -> version
+    this.allocBulk = new Map(); // bulk alloc key -> {from,to}
     this.inflight = new Map(); // bucket -> count
     this.seq = 0;
     this.seeded = false;
@@ -74,6 +81,12 @@ class OldDb {
     this._routingFlush = new Map(); // bucket -> timer
     this.replay();
     if (!this.seeded) this.seed();
+    // Online optimization switch: group commit for the write log. The process
+    // (and its PID) is never restarted; only the commit pipeline changes.
+    runtime.onModeChange((mode) => {
+      this.journal.setGroupCommit(mode === 'optimized');
+      log.info('optimization mode applied', { mode, pid: process.pid });
+    });
   }
 
   lockFor(bucket) {
@@ -130,6 +143,22 @@ class OldDb {
         case 'alloc':
           this.allocKeys.set(rec.key, rec.version);
           this.seq = Math.max(this.seq, rec.version);
+          break;
+        case 'alloc-bulk':
+          this.allocBulk.set(rec.key, { from: rec.from, to: rec.to });
+          this.seq = Math.max(this.seq, rec.to || 0);
+          break;
+        case 'bench-bulk': {
+          const s = this.bucket(rec.bucket, true);
+          for (const ev of rec.events || []) {
+            if (!s.events.some((e) => e.version === ev.version)) applyEventOrdered(s, ev);
+          }
+          this.seq = Math.max(this.seq, rec.to || 0);
+          break;
+        }
+        case 'opt-mode-audit':
+          // Runtime mode is never restored from disk (boot always defaults
+          // to baseline); audit records are acknowledged and ignored.
           break;
         case 'routing':
           this.routing.set(rec.bucket, rec.routing);
@@ -188,6 +217,75 @@ class OldDb {
     return { version, dedup: false };
   }
 
+  /**
+   * Reserve a contiguous global version range for bulk benchmark seeding.
+   * Keyed (idempotent) so a retried setup never reserves a second range and
+   * therefore never leaves a hole in the cross-DB version sequence.
+   */
+  async allocVersionBulk(key, count) {
+    const n = Math.max(1, Number(count) || 1);
+    const existing = this.allocBulk.get(key);
+    if (existing) return { ...existing, count: existing.to - existing.from + 1, dedup: true };
+    const from = this.seq + 1;
+    const to = this.seq + n;
+    this.seq = to;
+    const range = { key, from, to };
+    this.allocBulk.set(key, range);
+    await this.journal.append({ t: 'alloc-bulk', key, from, to, count: n, at: nowIso() });
+    return { ...range, count: n, dedup: false };
+  }
+
+  /**
+   * Construct the same-scale 4000-change starting bucket in ONE durable bulk
+   * commit (test scaffolding for the in-page benchmark). The per-event live
+   * write path is what the benchmark measures; this only builds the history.
+   */
+  async seedBench(bucket, count) {
+    const state = this.bucket(bucket, true);
+    if (state.events.length >= count) {
+      const stats = bucketStats(state);
+      return {
+        ok: true, reused: true, bucket, count: state.events.length,
+        from: state.events[0]?.version || 0, to: state.events[state.events.length - 1]?.version || 0,
+        object_count: stats.objectCount, dedup_bytes: stats.dedupBytes,
+        fingerprint: stateFingerprint({ objects: state.objects, refs: state.refs, sizes: state.sizes }),
+      };
+    }
+    const key = `bench-seed:${bucket}:${count}`;
+    const range = await this.allocVersionBulk(key, count);
+    const events = buildBenchSeedEvents(bucket, range.from, count);
+    for (const ev of events) applyEventOrdered(state, ev);
+    await this.journal.append({
+      t: 'bench-bulk', bucket, count, from: range.from, to: range.to, events, at: nowIso(),
+    });
+    const mq = await bulkPublishToMq(events);
+    const stats = bucketStats(state);
+    return {
+      ok: true, reused: false, bucket, count: events.length,
+      from: range.from, to: range.to,
+      object_count: stats.objectCount, dedup_bytes: stats.dedupBytes, blocks: stats.blocks.length,
+      fingerprint: stateFingerprint({ objects: state.objects, refs: state.refs, sizes: state.sizes }),
+      mq: mq && mq.json ? { accepted: mq.json.accepted, duplicate: mq.json.duplicate, stored: mq.json.stored } : { ok: false },
+    };
+  }
+
+  /** Reconcile bundle: every bucket's materialized state + full event log. */
+  reconcileBundle() {
+    const buckets = {};
+    for (const [b, state] of this.buckets) {
+      const stats = bucketStats(state);
+      buckets[b] = {
+        bucket: b, present: true,
+        objects: Object.values(state.objects),
+        refs: stats.blocks, dedup_bytes: stats.dedupBytes, object_count: stats.objectCount,
+        event_count: state.events.length, events: state.events,
+        max_version: state.events.length ? state.events[state.events.length - 1].version : 0,
+        fingerprint: stateFingerprint({ objects: state.objects, refs: state.refs, sizes: state.sizes }),
+      };
+    }
+    return { service: 'old-db', seq: this.seq, buckets, ts: nowIso() };
+  }
+
   // -- routing CAS ----------------------------------------------------------
 
   async casRouting(bucket, expectStates, patch) {
@@ -240,9 +338,16 @@ class OldDb {
 
   // -- writes ---------------------------------------------------------------
 
-  async applyWrite(bucket, norm) {
+  async applyWrite(bucket, norm, opts = {}) {
+    if (opts.fast || runtime.optMode === 'optimized') return this.applyWriteFast(bucket, norm);
+    return this.applyWriteBaseline(bucket, norm);
+  }
+
+  /** Baseline write path: one fsync per write, MQ push awaited inside the lock. */
+  async applyWriteBaseline(bucket, norm) {
     return this.withLock(bucket, async () => {
       this.inflight.set(bucket, (this.inflight.get(bucket) || 0) + 1);
+      const started = performance.now();
       try {
         const state = this.bucket(bucket, true);
 
@@ -258,12 +363,17 @@ class OldDb {
             message: `object not found: ${norm.path}`, at: nowIso(),
           };
           state.idem[norm.requestId] = outcome;
+          const t0 = performance.now();
           await this.journal.append({ t: 'write', bucket, request_id: norm.requestId, outcome });
+          runtime.hist.persist.observe(performance.now() - t0);
           return { httpStatus: 409, body: { ok: false, ...outcome, request_id: norm.requestId } };
         }
 
+        const tAlloc0 = performance.now();
         const version = this.seq + 1;
         this.seq = version;
+        const allocMs = performance.now() - tAlloc0;
+        runtime.hist.alloc.observe(allocMs);
         const ev = {
           version, bucket, request_id: norm.requestId, op: norm.op,
           path: norm.path,
@@ -273,13 +383,23 @@ class OldDb {
         applyEvent(state, ev);
         const outcome = { status: 'applied', version, ev, at: nowIso() };
         state.idem[norm.requestId] = outcome;
+        const tPersist0 = performance.now();
         await this.journal.append({ t: 'write', bucket, request_id: norm.requestId, outcome });
+        const persistMs = performance.now() - tPersist0;
+        runtime.hist.persist.observe(persistMs);
 
         // Notification is best-effort with durable resync safety net.
+        const tMq0 = performance.now();
         const delivered = await publishEventToMq(ev);
+        const mqMs = performance.now() - tMq0;
+        runtime.hist.mqPush.observe(mqMs);
         return {
           httpStatus: 200,
-          body: { ok: true, status: 'applied', version, request_id: norm.requestId, event: ev, mq_published: delivered },
+          body: {
+            ok: true, status: 'applied', version, request_id: norm.requestId, event: ev, mq_published: delivered,
+            optimization: 'baseline',
+            timing: { alloc_ms: Number(allocMs.toFixed(3)), persist_ms: Number(persistMs.toFixed(3)), mq_ms: Number(mqMs.toFixed(3)), total_ms: Number((performance.now() - started).toFixed(3)) },
+          },
         };
       } finally {
         const n = (this.inflight.get(bucket) || 1) - 1;
@@ -287,6 +407,112 @@ class OldDb {
         else this.inflight.set(bucket, n);
       }
     });
+  }
+
+  /**
+   * Optimized write path:
+   *  - O(1) ordered reducer (no per-event re-sort / duplicate scan on a long
+   *    history);
+   *  - the bucket state lock only guards the in-memory state transition and
+   *    log enqueue; the durability promise is awaited OUTSIDE the lock, so a
+   *    64-way burst coalesces in the DurableLog group commit (one writev +
+   *    fsync per window) while every response still waits for its fsync;
+   *  - MQ push is dispatched asynchronously after the durable commit is
+   *    enqueued (MQ is version-deduped and has flusher/boot resync safety).
+   * Rejection semantics are unchanged: missing delete -> 409, no version,
+   * no MQ notification, and the rejection is persisted by request id.
+   */
+  async applyWriteFast(bucket, norm) {
+    this.inflight.set(bucket, (this.inflight.get(bucket) || 0) + 1);
+    const started = performance.now();
+    try {
+      const phase = await this.withLock(bucket, () => {
+        const state = this.bucket(bucket, true);
+
+        const prior = state.idem[norm.requestId];
+        if (prior) {
+          return {
+            kind: 'replay',
+            httpStatus: prior.status === 'applied' ? 200 : 409,
+            body: { ok: prior.status === 'applied', replayed: true, ...prior },
+          };
+        }
+
+        if (norm.op === 'delete' && !state.objects[norm.path]) {
+          const outcome = {
+            status: 'rejected', code: 'OBJECT_NOT_FOUND',
+            message: `object not found: ${norm.path}`, at: nowIso(),
+          };
+          state.idem[norm.requestId] = outcome;
+          const commit = this.journal.append({ t: 'write', bucket, request_id: norm.requestId, outcome });
+          return { kind: 'reject', outcome, requestId: norm.requestId, commit };
+        }
+
+        const tAlloc0 = performance.now();
+        const version = this.seq + 1;
+        this.seq = version;
+        const allocMs = performance.now() - tAlloc0;
+        runtime.hist.alloc.observe(allocMs);
+
+        const ev = {
+          version, bucket, request_id: norm.requestId, op: norm.op,
+          path: norm.path,
+          ...(norm.op === 'put' ? { digest: norm.digest, bytes: norm.bytes } : {}),
+          at: nowIso(),
+        };
+        applyEventOrdered(state, ev);
+        const outcome = { status: 'applied', version, ev, at: nowIso() };
+        state.idem[norm.requestId] = outcome;
+        const commit = this.journal.append({ t: 'write', bucket, request_id: norm.requestId, outcome });
+
+        // Async queue push; timed for observability, never blocks the ack.
+        const mqStart = performance.now();
+        publishEventToMq(ev)
+          .then(() => runtime.hist.mqPush.observe(performance.now() - mqStart))
+          .catch(() => runtime.hist.mqPush.observe(performance.now() - mqStart));
+
+        return { kind: 'applied', version, ev, commit, allocMs };
+      });
+
+      if (phase.kind === 'replay') return { httpStatus: phase.httpStatus, body: phase.body };
+
+      if (phase.kind === 'reject') {
+        const t0 = performance.now();
+        await phase.commit; // rejection result is durable before the 409
+        runtime.hist.persist.observe(performance.now() - t0);
+        return {
+          httpStatus: 409,
+          body: {
+            ok: false, ...phase.outcome, request_id: phase.requestId, optimization: 'fast',
+            timing: { alloc_ms: 0, persist_ms: Number((performance.now() - t0).toFixed(3)), mq_ms: 0, total_ms: Number((performance.now() - started).toFixed(3)) },
+          },
+        };
+      }
+
+      // Effective write: wait for the group commit fsync BEFORE returning.
+      const tPersist0 = performance.now();
+      await phase.commit;
+      const persistMs = performance.now() - tPersist0;
+      runtime.hist.persist.observe(persistMs);
+      return {
+        httpStatus: 200,
+        body: {
+          ok: true, status: 'applied', version: phase.version,
+          request_id: norm.requestId, event: phase.ev, mq_published: 'async',
+          optimization: 'fast',
+          timing: {
+            alloc_ms: Number(phase.allocMs.toFixed(3)),
+            persist_ms: Number(persistMs.toFixed(3)),
+            mq_ms: null,
+            total_ms: Number((performance.now() - started).toFixed(3)),
+          },
+        },
+      };
+    } finally {
+      const n = (this.inflight.get(bucket) || 1) - 1;
+      if (n <= 0) this.inflight.delete(bucket);
+      else this.inflight.set(bucket, n);
+    }
   }
 
   async purgeBucket(bucket) {
@@ -317,6 +543,18 @@ async function publishEventToMq(ev, tries = 5) {
   }
   pendingMq.push(ev);
   return false;
+}
+
+/** Bulk durable publish used by benchmark history seeding (MQ dedups by version). */
+async function bulkPublishToMq(messages) {
+  try {
+    return await httpJson(`${MQ_URL}/bulk-publish`, {
+      method: 'POST', body: { messages }, timeoutMs: 60000,
+    });
+  } catch (err) {
+    log.error('bulk MQ publish failed', { err: err.message, count: messages.length });
+    return { ok: false, error: err.message };
+  }
 }
 
 async function mqFlusher(db) {
@@ -363,23 +601,50 @@ const db = new OldDb(DATA_DIR);
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
+  instrumentRequest(req, res);
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
 
   try {
+    if (await handleInternalControl(req, res, p)) return;
+
     if (p === '/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'old-db', ts: nowIso(), seq: db.seq, seeded: db.seeded });
+      return sendJson(res, 200, {
+        ok: true, service: 'old-db', role: 'old-db', pid: process.pid,
+        opt_mode: runtime.optMode, ts: nowIso(), seq: db.seq, seeded: db.seeded,
+        inflight: [...db.inflight.entries()].reduce((n, [, c]) => n + c, 0),
+      });
     }
 
     if (p === '/internal/meta' && req.method === 'GET') {
-      return sendJson(res, 200, { seq: db.seq, seeded: db.seeded, buckets: SEED_BUCKETS });
+      return sendJson(res, 200, { seq: db.seq, seeded: db.seeded, buckets: SEED_BUCKETS, opt_mode: runtime.optMode, pid: process.pid });
     }
 
     if (p === '/internal/seq/alloc' && req.method === 'POST') {
       const body = await readJson(req);
       if (!body.key) throw httpError(400, 'MISSING_KEY', 'key required');
-      const r = await db.allocVersion(String(body.key));
-      return sendJson(res, 200, r);
+      const r = await timeStage(runtime.hist.alloc, () => db.allocVersion(String(body.key)));
+      return sendJson(res, 200, { ...r, pid: process.pid });
+    }
+
+    if (p === '/internal/seq/alloc-bulk' && req.method === 'POST') {
+      const body = await readJson(req);
+      if (!body.key) throw httpError(400, 'MISSING_KEY', 'key required');
+      const count = Math.min(Number(body.count) || 1, 200000);
+      const r = await timeStage(runtime.hist.alloc, () => db.allocVersionBulk(String(body.key), count));
+      return sendJson(res, 200, { ...r, pid: process.pid });
+    }
+
+    if (p === '/internal/bench/seed' && req.method === 'POST') {
+      const body = await readJson(req, 16 * 1024 * 1024);
+      const bucket = String(body.bucket || 'bench-old').trim();
+      const count = Math.min(Math.max(Number(body.count) || 4000, 1), 20000);
+      const r = await db.seedBench(bucket, count);
+      return sendJson(res, 200, { ...r, pid: process.pid, opt_mode: runtime.optMode });
+    }
+
+    if (p === '/internal/reconcile/bundle' && req.method === 'GET') {
+      return sendJson(res, 200, db.reconcileBundle());
     }
 
     if (p === '/internal/routing' && req.method === 'GET') {
@@ -417,8 +682,49 @@ const server = http.createServer(async (req, res) => {
       const bucket = decodeURIComponent(m[1]);
       const body = await readJson(req);
       const norm = normalizeWrite({ ...body, bucket });
-      const result = await db.applyWrite(bucket, norm);
+      const result = await db.applyWrite(bucket, norm, { fast: runtime.optMode === 'optimized' });
       return sendJson(res, result.httpStatus, result.body);
+    }
+
+    m = p.match(/^\/internal\/buckets\/([^/]+)\/objects$/);
+    if (m && req.method === 'GET') {
+      const bucket = decodeURIComponent(m[1]);
+      const state = db.bucket(bucket);
+      if (!state) return sendJson(res, 404, { ok: false, code: 'BUCKET_ABSENT', bucket });
+      return sendJson(res, 200, {
+        bucket, present: true, object_count: Object.keys(state.objects).length,
+        objects: bucketObjects(state),
+      });
+    }
+
+    m = p.match(/^\/internal\/buckets\/([^/]+)\/blocks$/);
+    if (m && req.method === 'GET') {
+      const bucket = decodeURIComponent(m[1]);
+      const state = db.bucket(bucket);
+      if (!state) return sendJson(res, 404, { ok: false, code: 'BUCKET_ABSENT', bucket });
+      const stats = bucketStats(state);
+      return sendJson(res, 200, {
+        bucket, present: true, object_count: stats.objectCount,
+        dedup_bytes: stats.dedupBytes, refs: stats.blocks, blocks: stats.blocks,
+      });
+    }
+
+    m = p.match(/^\/internal\/buckets\/([^/]+)\/summary$/);
+    if (m && req.method === 'GET') {
+      const bucket = decodeURIComponent(m[1]);
+      const state = db.bucket(bucket);
+      if (!state) return sendJson(res, 404, { ok: false, code: 'BUCKET_ABSENT', bucket });
+      const stats = bucketStats(state);
+      return sendJson(res, 200, {
+        bucket, present: true,
+        objects: Object.values(state.objects),
+        refs: stats.blocks, dedup_bytes: stats.dedupBytes,
+        object_count: stats.objectCount, block_count: stats.blockCount,
+        event_count: state.events.length,
+        max_version: state.events.length ? state.events[state.events.length - 1].version : 0,
+        fingerprint: stateFingerprint({ objects: state.objects, refs: state.refs, sizes: state.sizes }),
+        routing: db.getRouting(bucket),
+      });
     }
 
     m = p.match(/^\/internal\/buckets\/([^/]+)\/state$/);

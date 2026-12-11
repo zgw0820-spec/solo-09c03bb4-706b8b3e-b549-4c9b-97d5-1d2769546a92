@@ -31,10 +31,15 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 const core = require('../lib/core');
+const {
+  runtime, instrumentRequest, handleInternalControl, startModeSync,
+} = require('../lib/runtime');
+const benchmark = require('./benchmark');
 
 const {
   sleep, nowIso, rid, sendJson, readJson, httpJson, waitFor,
-  normalizeWrite, httpError, makeLogger, replayEvents, bucketStats, shardForBucket,
+  normalizeWrite, httpError, makeLogger, replayEvents, replayEventsFast,
+  bucketStats, shardForBucket,
 } = core;
 
 const SHARD_COUNT = Number(process.env.SHARD_COUNT || 4);
@@ -49,8 +54,16 @@ const MQ_URL = (process.env.MQ_URL || 'http://mq:9200').replace(/\/$/, '');
 const WEB_DIR = process.env.WEB_DIR || path.join(__dirname, '..', '..', 'web');
 const REPORT_FILE = process.env.REPORT_FILE || '/reports/stress-report.json';
 const PEER_URL = (process.env.PEER_URL || '').replace(/\/$/, '');
+const SELF_URL = process.env.SELF_URL || `http://127.0.0.1:${PORT}`;
+
+runtime.role = `gateway-${GW_ID}`;
+runtime.serviceName = process.env.SERVICE_NAME || `gsb-gateway-${GW_ID}`;
 
 const log = makeLogger(`gateway-${GW_ID}`);
+
+// The gateway learns about mode changes made through the peer gateway via the
+// old-db authority poller; the local console controller sets it directly.
+startModeSync(OLD_URL);
 
 // ---------------------------------------------------------------------------
 // Local counters
@@ -124,6 +137,28 @@ async function getRouting(bucket) {
 }
 
 /**
+ * Tiny TTL routing cache used by READ/QUERY paths in optimized mode. The write
+ * path and migration orchestration always read fresh routing (the cutover
+ * barrier depends on it). TTL is short (80ms) and local migration actions
+ * invalidate explicitly, so a switch is visible within one TTL at worst.
+ */
+const routingCache = new Map();
+const ROUTING_CACHE_TTL_MS = Number(process.env.ROUTING_CACHE_TTL_MS || 80);
+async function getRoutingCached(bucket) {
+  if (runtime.optMode !== 'optimized') return getRouting(bucket);
+  const now = Date.now();
+  const hit = routingCache.get(bucket);
+  if (hit && now - hit.at < ROUTING_CACHE_TTL_MS) return hit.rt;
+  const rt = await getRouting(bucket);
+  routingCache.set(bucket, { rt, at: now });
+  return rt;
+}
+function invalidateRoutingCache(bucket) {
+  if (bucket) routingCache.delete(bucket);
+  else routingCache.clear();
+}
+
+/**
  * Cutover barrier: while a bucket is `cutting`, writes wait for the routing
  * decision instead of failing. The cutover protocol flips to new (or back to
  * old on abort) within a second or two.
@@ -144,6 +179,134 @@ async function resolveRoutingForWrite(bucket) {
 
 function targetForRouting(rt) {
   return rt.location === 'new' && rt.state === 'serving-new' ? NEW_URL : OLD_URL;
+}
+
+// ---------------------------------------------------------------------------
+// Five-process topology / observability + online optimization switch
+// ---------------------------------------------------------------------------
+
+const switchHistory = [];
+const benchJobs = new Map();
+
+async function fetchInfo(base, role, name, { self = false } = {}) {
+  if (self) return {
+    role, name, url: SELF_URL, alive: true,
+    pid: process.pid, hostname: runtime.hostname, opt_mode: runtime.optMode,
+    inflight: runtime.inflight, uptime_s: runtime.uptimeS(), info: runtime.info(),
+  };
+  try {
+    const r = await httpJson(`${base}/internal/info`, { timeoutMs: 2500 });
+    if (!r.ok || !r.json) throw new Error(`info ${r.status}`);
+    return {
+      role, name, url: base, alive: true,
+      pid: r.json.pid, hostname: r.json.hostname, opt_mode: r.json.opt_mode,
+      inflight: r.json.inflight, uptime_s: r.json.uptime_s, info: r.json,
+    };
+  } catch (err) {
+    return { role, name, url: base, alive: false, error: err.message, pid: null, hostname: null, opt_mode: null, info: null };
+  }
+}
+
+/** Collect PID / in-flight / stage & route latency for all five processes. */
+async function collectTopology() {
+  const peerId = GW_ID === 'a' ? 'b' : 'a';
+  const processes = await Promise.all([
+    fetchInfo(`http://127.0.0.1:${PORT}`, `gateway-${GW_ID}`, `gsb-gateway-${GW_ID}`, { self: true }),
+    PEER_URL ? fetchInfo(PEER_URL, `gateway-${peerId}`, `gsb-gateway-${peerId}`)
+      : Promise.resolve({ role: `gateway-${peerId}`, name: `gsb-gateway-${peerId}`, url: PEER_URL || null, alive: false, error: 'PEER_URL not configured', pid: null, opt_mode: null, info: null }),
+    fetchInfo(OLD_URL, 'old-db', 'gsb-old-db'),
+    fetchInfo(NEW_URL, 'new-db', 'gsb-new-db'),
+    fetchInfo(MQ_URL, 'mq', 'gsb-mq'),
+  ]);
+  return {
+    ts: nowIso(),
+    gateway: GW_ID,
+    mode: runtime.optMode,
+    thresholds: benchmark.THRESHOLDS,
+    processes,
+    switch_history: switchHistory.slice(-20),
+  };
+}
+
+async function waitAllModes(mode, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  let topo = null;
+  while (Date.now() < deadline) {
+    topo = await collectTopology();
+    if (topo.processes.every((p) => p.alive && p.opt_mode === mode)) return topo;
+    await sleep(120);
+  }
+  return topo;
+}
+
+/**
+ * Flip the whole cluster between `baseline` (default) and `optimized` at
+ * runtime. No process is started/stopped, so every PID is preserved and
+ * in-flight requests keep running on the same event loop. The old-db is the
+ * mode authority (POST); the switch is fan-out to the other four processes
+ * and each process additionally polls the authority for convergence.
+ */
+async function setClusterMode(mode, source = 'console') {
+  if (!['baseline', 'optimized'].includes(mode)) throw httpError(400, 'BAD_MODE', 'mode must be baseline|optimized');
+  const from = runtime.optMode;
+  const pidSnapshot = (await collectTopology()).processes.map((p) => ({ role: p.role, pid: p.pid }));
+
+  // Authority first (persists nothing to disk; mode is runtime-only by design).
+  const results = {};
+  const calls = [
+    ['old-db', OLD_URL, `${OLD_URL}/internal/opt/mode`],
+    ['new-db', NEW_URL, `${NEW_URL}/internal/opt/mode`],
+    ['mq', MQ_URL, `${MQ_URL}/internal/opt/mode`],
+  ];
+  if (PEER_URL) calls.push([`gateway-${GW_ID === 'a' ? 'b' : 'a'}`, PEER_URL, `${PEER_URL}/internal/opt/mode`]);
+  await Promise.all(calls.map(async ([name, , url]) => {
+    try {
+      const r = await httpJson(url, { method: 'POST', body: { mode, source }, timeoutMs: 4000 });
+      results[name] = { ok: r.ok, status: r.status };
+    } catch (e) {
+      results[name] = { ok: false, error: e.message };
+    }
+  }));
+  runtime.setMode(mode, source); // this gateway
+  invalidateRoutingCache(); // mode change alters which read path/cache policy applies
+  const topo = await waitAllModes(mode);
+  const pidAfter = topo.processes.map((p) => ({ role: p.role, pid: p.pid }));
+  const pidStable = pidSnapshot.length === pidAfter.length &&
+    pidSnapshot.every((b) => pidAfter.find((a) => a.role === b.role && a.pid === b.pid));
+  const entry = { at: nowIso(), from, to: mode, source, pids: pidAfter, pid_stable: pidStable, fanout: results };
+  switchHistory.push(entry);
+  if (switchHistory.length > 50) switchHistory.shift();
+  log.info('cluster optimization mode switched', { from, to: mode, source, pidStable, fanout: results });
+  return { ok: true, mode, from, changed: from !== mode, pid_stable: pidStable, fanout: results, processes: topo.processes };
+}
+
+const benchmarkCtx = {
+  urls: { old: OLD_URL, new: NEW_URL, mq: MQ_URL, self: SELF_URL, peer: PEER_URL },
+  setMode: (mode) => setClusterMode(mode, 'benchmark-compare'),
+  topology: collectTopology,
+};
+
+function startBenchJob(kind, params) {
+  const id = rid('benchjob');
+  const job = {
+    id, kind, status: 'running',
+    progress: { phase: 'init', message: '任务已排队' },
+    params, started_at: nowIso(), finished_at: null, result: null, error: null,
+  };
+  benchJobs.set(id, job);
+  const onProgress = (p) => { job.progress = { ...job.progress, ...p, at: nowIso() }; };
+  const promise = kind === 'compare'
+    ? benchmark.runCompare(params || {}, benchmarkCtx, onProgress)
+    : benchmark.runBenchmark(params || {}, benchmarkCtx, onProgress);
+  promise.then((result) => {
+    job.status = 'done'; job.result = result; job.finished_at = nowIso();
+    job.progress = { ...job.progress, phase: 'done', message: '实测完成' };
+  }).catch((err) => {
+    job.status = 'error'; job.error = err.stack || err.message; job.finished_at = nowIso();
+    job.progress = { ...job.progress, phase: 'error', message: err.message };
+    log.error('benchmark job failed', { id, err: err.message });
+  });
+  return id;
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +401,7 @@ async function putRouting(bucket, patch) {
   const r = await oldCall(`/internal/routing/${enc(bucket)}`, {
     method: 'POST', body: { action: 'put', patch },
   });
+  invalidateRoutingCache(bucket);
   return r.json;
 }
 
@@ -549,15 +713,29 @@ async function fetchMqBucketVersions(bucket) {
  * real difference.
  */
 async function reconcileBucket(bucket, { mqWaitMs = 3000 } = {}) {
+  const tStart = process.hrtime.bigint();
+  const trace = [];
+  const mark = (step) => trace.push(`${step}=${(Number(process.hrtime.bigint() - tStart) / 1e6).toFixed(0)}ms`);
+  const mode = runtime.optMode;
   const rt = await getRouting(bucket);
+  mark('routing');
   const onNew = rt.location === 'new' && rt.state === 'serving-new';
   const base = onNew ? NEW_URL : OLD_URL;
 
+  const tFetch0 = process.hrtime.bigint();
   const stRes = await httpJson(`${base}/internal/buckets/${enc(bucket)}/state`);
+  const fetchStateMs = Number(process.hrtime.bigint() - tFetch0) / 1e6;
+  mark('state-fetch');
   const actual = stRes.json || {};
   const events = actual.events || [];
-  const expected = replayEvents(events);
+  const tReplay0 = process.hrtime.bigint();
+  // Optimized mode uses the O(n) ordered replay; baseline keeps the original
+  // per-event sort/scan reducer so the before/after spike is reproducible.
+  const expected = mode === 'optimized' ? replayEventsFast(events) : replayEvents(events);
+  const replayMs = Number(process.hrtime.bigint() - tReplay0) / 1e6;
+  mark('replay');
   const differences = diffStates(expected, actual);
+  mark('diff');
 
   const eventVersions = events.map((e) => e.version).sort((a, b) => a - b);
   const eventSet = new Set(eventVersions);
@@ -568,14 +746,38 @@ async function reconcileBucket(bucket, { mqWaitMs = 3000 } = {}) {
 
   // Poll the queue until it covers every snapshot event version (publish is
   // awaited on the write path and failed publishes are retried by flushers).
+  //
+  // Performance note: the historical baseline expression rebuilt `new Set(mq.versions)`
+  // INSIDE the eventVersions.filter predicate, which is O(n^2) Set construction
+  // (millions of adds at a 4k+ history) and synchronously blocks the gateway
+  // event loop for seconds — the exact reconcile spike that starves /health and
+  // object/block queries. Optimized mode hoists one Set per poll (O(n));
+  // baseline mode keeps the original expression so the before/after spike is
+  // reproducible.
+  const tMqPhase0 = process.hrtime.bigint();
   let mq = await fetchMqBucketVersions(bucket);
+  let mqPolls = 0;
+  const mqFirstCount = mq.versions.length;
+  let mqMissingFirst = 0;
+  const coverageMissing = (mqVersionsList) => {
+    if (mode === 'optimized') {
+      const mqVersionSet = new Set(mqVersionsList);
+      return eventVersions.filter((v) => !mqVersionSet.has(v));
+    }
+    // Baseline-compatible: original per-predicate Set reconstruction.
+    return eventVersions.filter((v) => !new Set(mqVersionsList).has(v));
+  };
   const deadline = Date.now() + mqWaitMs;
   while (Date.now() < deadline) {
-    const missing = eventVersions.filter((v) => !new Set(mq.versions).has(v));
+    const missing = coverageMissing(mq.versions);
+    if (mqPolls === 0) mqMissingFirst = missing.length;
     if (missing.length === 0) break;
+    mqPolls += 1;
     await sleep(250);
     mq = await fetchMqBucketVersions(bucket);
   }
+  const mqPhaseMs = Number(process.hrtime.bigint() - tMqPhase0) / 1e6;
+  mark('mq-phase');
 
   const mqVersions = mq.versions;
   const mqSet = new Set(mqVersions);
@@ -604,15 +806,31 @@ async function reconcileBucket(bucket, { mqWaitMs = 3000 } = {}) {
     }
   }
 
+  const totalMs = Number(process.hrtime.bigint() - tStart) / 1e6;
+  runtime.hist.reconcile.observe(totalMs);
   const report = {
     bucket,
     at: nowIso(),
     gateway: GW_ID,
+    mode,
     location: rt.location,
     state: rt.state,
     ok: differences.length === 0,
     diffCount: differences.length,
     differences,
+    timing: {
+      total_ms: Number(totalMs.toFixed(2)),
+      fetch_state_ms: Number(fetchStateMs.toFixed(2)),
+      replay_ms: Number(replayMs.toFixed(2)),
+      mq_phase_ms: Number(mqPhaseMs.toFixed(2)),
+      mq_polls: mqPolls,
+      mq_first_count: mqFirstCount,
+      mq_missing_first: mqMissingFirst,
+      trace,
+      replay_engine: mode === 'optimized' ? 'ordered-fast' : 'sort-per-event-baseline',
+      mq_check_engine: mode === 'optimized' ? 'set-hoisted-on' : 'set-per-filter-baseline',
+      mq_wait_budget_ms: mqWaitMs,
+    },
     checks: {
       events: events.length,
       objects_expected: Object.keys(expected.objects).length,
@@ -639,12 +857,19 @@ async function reconcileBucket(bucket, { mqWaitMs = 3000 } = {}) {
  * it settles or the budget is exhausted.
  */
 async function globalReconcile({ attempts = 4 } = {}) {
+  const tStart = process.hrtime.bigint();
   let last = null;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     last = await globalReconcileOnce();
-    if (last.ok) return last;
+    if (last.ok) {
+      runtime.hist.globalReconcile.observe(Number(process.hrtime.bigint() - tStart) / 1e6);
+      last.mode = runtime.optMode;
+      return last;
+    }
     if (attempt < attempts) await sleep(800);
   }
+  runtime.hist.globalReconcile.observe(Number(process.hrtime.bigint() - tStart) / 1e6);
+  if (last) last.mode = runtime.optMode;
   return last;
 }
 
@@ -782,15 +1007,16 @@ async function overview() {
     let oldCleared = false;
     let fingerprint = null;
     if (onNew) {
-      const ns = await newCall(`/internal/buckets/${enc(b)}/state`).catch(() => null);
+      // Lightweight projection (no full event log) so the 2s overview poll does
+      // not serialize/parse a multi-thousand-event history.
+      const ns = await newCall(`/internal/buckets/${enc(b)}/blocks`).catch(() => null);
       if (ns && ns.ok && ns.json) {
         stats = {
           objectCount: ns.json.object_count,
           dedupBytes: ns.json.dedup_bytes,
-          blockCount: (ns.json.refs || []).length,
+          blockCount: (ns.json.refs || ns.json.blocks || []).length,
         };
-        statePresent = ns.json.present;
-        fingerprint = ns.json.fingerprint;
+        statePresent = true;
       }
       const os = await oldCall(`/internal/buckets/${enc(b)}/state`).catch((e) => e);
       oldCleared = !(os && os.ok && os.json && os.json.present);
@@ -821,6 +1047,8 @@ async function overview() {
   buckets.sort((a, b) => a.bucket.localeCompare(b.bucket));
   return {
     gateway: GW_ID,
+    gateway_pid: process.pid,
+    optimization: runtime.optMode,
     peer: peerMetrics ? peerMetrics.gateway : null,
     ts: nowIso(),
     uptime_s: Math.round((Date.now() - new Date(metrics.started_at).getTime()) / 1000),
@@ -869,14 +1097,84 @@ function serveWeb(req, res) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
+  instrumentRequest(req, res);
 
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
 
   try {
+    if (await handleInternalControl(req, res, p)) return;
+
     if (p === '/' || p === '/index.html') return serveWeb(req, res);
 
     if (p === '/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'gateway', gateway: GW_ID, ts: nowIso() });
+      // Local-only liveness: never fans out to upstreams, so it stays fast
+      // even while a heavy reconcile runs in another (mode-aware) path.
+      return sendJson(res, 200, {
+        ok: true, service: 'gateway', gateway: GW_ID, pid: process.pid,
+        opt_mode: runtime.optMode, inflight: runtime.inflight,
+        uptime_s: runtime.uptimeS(), ts: nowIso(),
+      });
+    }
+
+    // ---- Five-process observability + online optimization switch ----------
+    if (p === '/api/processes' && req.method === 'GET') {
+      return sendJson(res, 200, await collectTopology());
+    }
+
+    if (p === '/api/optimization' && req.method === 'GET') {
+      const topo = await collectTopology();
+      return sendJson(res, 200, {
+        mode: runtime.optMode,
+        default_mode: 'baseline',
+        thresholds: benchmark.THRESHOLDS,
+        history: switchHistory.slice(-20),
+        processes: topo.processes,
+      });
+    }
+
+    if (p === '/api/optimization/mode' && req.method === 'POST') {
+      const body = await readJson(req).catch(() => ({}));
+      const r = await setClusterMode(body.mode, body.source || 'console');
+      return sendJson(res, 200, r);
+    }
+
+    // ---- In-page same-scale benchmark (async jobs + sync endpoints) ------
+    if (p === '/api/benchmark/start' && req.method === 'POST') {
+      const body = await readJson(req, 16 * 1024 * 1024).catch(() => ({}));
+      const id = startBenchJob('run', body);
+      return sendJson(res, 202, { ok: true, job_id: id });
+    }
+
+    if (p === '/api/benchmark/compare/start' && req.method === 'POST') {
+      const body = await readJson(req, 16 * 1024 * 1024).catch(() => ({}));
+      const id = startBenchJob('compare', body);
+      return sendJson(res, 202, { ok: true, job_id: id });
+    }
+
+    let jm = p.match(/^\/api\/benchmark\/jobs\/([^/]+)$/);
+    if (jm && req.method === 'GET') {
+      const job = benchJobs.get(decodeURIComponent(jm[1]));
+      if (!job) return sendJson(res, 404, { ok: false, code: 'JOB_NOT_FOUND' });
+      return sendJson(res, 200, job);
+    }
+
+    if (p === '/api/benchmark/jobs' && req.method === 'GET') {
+      return sendJson(res, 200, { jobs: [...benchJobs.values()].slice(-20).map((j) => ({
+        id: j.id, kind: j.kind, status: j.status, progress: j.progress,
+        started_at: j.started_at, finished_at: j.finished_at, error: j.error,
+      })) });
+    }
+
+    if (p === '/api/benchmark/run' && req.method === 'POST') {
+      const body = await readJson(req, 16 * 1024 * 1024).catch(() => ({}));
+      const report = await benchmark.runBenchmark(body, benchmarkCtx, (prog) => log.info('benchmark progress', prog));
+      return sendJson(res, 200, report);
+    }
+
+    if (p === '/api/benchmark/compare' && req.method === 'POST') {
+      const body = await readJson(req, 16 * 1024 * 1024).catch(() => ({}));
+      const report = await benchmark.runCompare(body, benchmarkCtx, (prog) => log.info('compare progress', prog));
+      return sendJson(res, 200, report);
     }
 
     if (p === '/api/health' && req.method === 'GET') {
@@ -970,17 +1268,22 @@ const server = http.createServer(async (req, res) => {
         return await handleWrite(req, res, bucket, body, 'DELETE');
       }
       if (action === 'events' && req.method === 'GET') {
-        const rt = await getRouting(bucket);
+        const rt = await getRoutingCached(bucket);
         const base = rt.location === 'new' && rt.state === 'serving-new' ? NEW_URL : OLD_URL;
         const q = url.searchParams.toString();
         const r = await httpJson(`${base}/internal/buckets/${enc(bucket)}/events${q ? `?${q}` : ''}`);
         return sendJson(res, r.status, r.json || { ok: false });
       }
       if (action === 'blocks' && req.method === 'GET') {
-        const rt = await getRouting(bucket);
+        const rt = await getRoutingCached(bucket);
         const base = rt.location === 'new' && rt.state === 'serving-new' ? NEW_URL : OLD_URL;
-        const r = await httpJson(`${base}/internal/buckets/${enc(bucket)}/state`);
-        return sendJson(res, r.status, { bucket, blocks: (r.json?.refs || []), dedup_bytes: r.json?.dedup_bytes || 0 });
+        const r = await httpJson(`${base}/internal/buckets/${enc(bucket)}/blocks`);
+        const blocks = r.json?.refs || r.json?.blocks || [];
+        return sendJson(res, r.status, {
+          bucket, blocks, dedup_bytes: r.json?.dedup_bytes || 0,
+          object_count: r.json?.object_count || 0, gateway: GW_ID,
+          opt_mode: runtime.optMode,
+        });
       }
       if (action === 'reconcile' && req.method === 'GET') {
         return sendJson(res, 200, await reconcileBucket(bucket));
@@ -1004,11 +1307,11 @@ const server = http.createServer(async (req, res) => {
     m = p.match(/^\/api\/buckets\/([^/]+)$/);
     if (m && req.method === 'GET') {
       const bucket = decodeURIComponent(m[1]);
-      const rt = await getRouting(bucket);
+      const rt = await getRoutingCached(bucket);
       const onNew = rt.location === 'new' && rt.state === 'serving-new';
       const base = onNew ? NEW_URL : OLD_URL;
       const [st, ev] = await Promise.all([
-        httpJson(`${base}/internal/buckets/${enc(bucket)}/state`).catch((e) => ({ json: { error: e.message }, status: 502 })),
+        httpJson(`${base}/internal/buckets/${enc(bucket)}/summary`).catch((e) => ({ json: { error: e.message }, status: 502 })),
         httpJson(`${base}/internal/buckets/${enc(bucket)}/events?after=0&limit=50`).catch(() => ({ json: { events: [] } })),
       ]);
       return sendJson(res, 200, {
@@ -1023,10 +1326,18 @@ const server = http.createServer(async (req, res) => {
     m = p.match(/^\/api\/buckets\/([^/]+)\/objects$/);
     if (m && req.method === 'GET') {
       const bucket = decodeURIComponent(m[1]);
-      const rt = await getRouting(bucket);
+      const rt = await getRoutingCached(bucket);
       const base = rt.location === 'new' && rt.state === 'serving-new' ? NEW_URL : OLD_URL;
-      const r = await httpJson(`${base}/internal/buckets/${enc(bucket)}/state`);
-      return sendJson(res, r.status, { bucket, objects: r.json?.objects || [], state: r.json });
+      const r = await httpJson(`${base}/internal/buckets/${enc(bucket)}/objects`);
+      const objects = r.json?.objects || [];
+      // `state` stays a compact projection (no event log) for backward
+      // compatibility with clients that read the wrapper.
+      return sendJson(res, r.status, {
+        bucket, objects,
+        object_count: r.json?.object_count ?? objects.length,
+        gateway: GW_ID, opt_mode: runtime.optMode,
+        state: { bucket, object_count: r.json?.object_count ?? objects.length, present: r.json?.present },
+      });
     }
 
     // Generic write with bucket in body.

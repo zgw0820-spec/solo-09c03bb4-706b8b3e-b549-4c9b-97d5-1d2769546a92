@@ -88,6 +88,35 @@
   .pill-count { background: #f1f5f9; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-family: var(--mono); }
   .toolbar { display: flex; gap: 8px; align-items: center; }
   .kbd { font-family: var(--mono); background: #f1f5f9; border: 1px solid var(--line); border-radius: 6px; padding: 0 6px; font-size: 11px; }
+  /* ---- ops observability + benchmark ---- */
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; padding: 7px 14px; font-weight: 600; background: #fff; color: var(--muted); }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button.active.baseline { background: #0f172a; color: #fff; }
+  .seg button.active.optimized { background: var(--ok); color: #fff; }
+  .pid-cell { font-family: var(--mono); font-weight: 700; color: var(--ink); }
+  .lat-good { color: var(--ok); font-weight: 700; }
+  .lat-warn { color: var(--warn); font-weight: 700; }
+  .lat-bad { color: var(--bad); font-weight: 700; }
+  .bench-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin: 12px 0; }
+  .bench-metric { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #f8fafc; }
+  .bench-metric .lab { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .bench-metric .val { font-family: var(--mono); font-size: 18px; font-weight: 700; }
+  .verdict-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 8px; margin: 10px 0; }
+  .verdict-item { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 13px; background: #fff; }
+  .verdict-item .mark { font-weight: 800; }
+  .verdict-item.pass { border-color: #86efac; background: var(--ok-bg); color: #14532d; }
+  .verdict-item.fail { border-color: #fca5a5; background: var(--bad-bg); color: #991b1b; }
+  .progress-log { background: #0f172a; color: #bbf7d0; border-radius: 8px; padding: 10px 12px; font-family: var(--mono); font-size: 12px; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+  .bar-track { height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; min-width: 90px; display: inline-block; width: 110px; vertical-align: middle; }
+  .bar-track > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg,#f59e0b,#2563eb); }
+  .bar-track > i.good { background: var(--ok); }
+  .bar-track > i.bad { background: var(--bad); }
+  .mode-pill { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; font-family: var(--mono); }
+  .mode-pill.baseline { background: #e2e8f0; color: #334155; }
+  .mode-pill.optimized { background: var(--ok-bg); color: #166534; }
+  .mini-table th, .mini-table td { padding: 6px 8px; font-size: 12px; }
+  details.bench-detail summary { cursor: pointer; font-weight: 700; margin: 8px 0; }
 </style>
 </head>
 <body>
@@ -159,6 +188,54 @@
       </div>
     </section>
   </div>
+
+  <section class="panel">
+    <div class="hd">
+      <h2>五进程运维观测</h2>
+      <span class="muted" style="font-size:12px">双网关 A/B · 原库 · 新分片库 · 消息队列：PID、在途、取号/落盘/推队列/核对耗时、探活与查询 p95/峰值（2s 刷新）</span>
+      <span class="spacer" style="flex:1"></span>
+      <div class="seg" id="modeSeg">
+        <button type="button" id="modeBtnBaseline" class="active baseline" onclick="switchMode('baseline')">基线模式（默认）</button>
+        <button type="button" id="modeBtnOptimized" class="optimized" onclick="switchMode('optimized')">在线优化</button>
+      </div>
+      <span id="modeState" class="mode-pill baseline">baseline</span>
+    </div>
+    <div class="bd" style="padding:0; overflow-x:auto">
+      <table class="mini-table" id="procTable">
+        <thead><tr>
+          <th>进程</th><th class="num">PID</th><th>状态</th><th class="num">运行 s</th>
+          <th class="num">在途/峰</th><th>模式</th>
+          <th class="num">取号 p95/峰</th><th class="num">落盘 p95/峰</th><th class="num">推队列 p95/峰</th>
+          <th class="num">核对 p95/峰</th><th class="num">/health p95/峰</th>
+          <th class="num">对象查询 p95/峰</th><th class="num">块查询 p95/峰</th>
+        </tr></thead>
+        <tbody id="procRows"><tr><td colspan="13" class="muted">加载中…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="bd" style="border-top:1px solid var(--line); font-size:12px" id="switchHistory">
+      <span class="muted">切换记录将显示在这里；切换只翻转运行时开关，五进程 PID 不变、在途请求不报错，撤回后新请求回基线。</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="hd">
+      <h2>同规模实测 · 在线优化验证</h2>
+      <span class="muted" style="font-size:12px">复刻事故规模：单桶 4000 条历史后，双网关 64 路并发写删（put/delete 混写），并叠加探活/对象/块查询与核对计时</span>
+    </div>
+    <div class="bd">
+      <form class="write-form" onsubmit="return false" style="margin-bottom:10px">
+        <label class="f">历史条数 <input id="bmHistory" type="number" min="100" max="20000" value="4000" /></label>
+        <label class="f">并发路数 <input id="bmConcurrency" type="number" min="8" max="256" value="64" /></label>
+        <label class="f">计时轮次 <input id="bmRounds" type="number" min="1" max="6" value="4" /></label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="primary" type="button" id="bmRunBtn" onclick="runBenchmarkJob('run')">▶ 跑当前模式实测</button>
+          <button class="violet" type="button" id="bmCompareBtn" onclick="runBenchmarkJob('compare')">⚡ 一键对比（基线→优化→撤回）</button>
+        </div>
+      </form>
+      <div class="progress-log" id="bmLog">// 选择参数后运行实测。对比流程会自动：基线实测 → 在线启用优化（PID 不变 + 切换期 canary 写）→ 优化实测 → 撤回基线 → 输出 65%/70%/50ms 判定。</div>
+      <div id="bmResult"></div>
+    </div>
+  </section>
 
   <section class="panel">
     <div class="hd"><h2>消息队列通知（按版号去重，版序排列）</h2>
@@ -472,6 +549,206 @@ document.getElementById('wBucket').addEventListener('change', e => { selectedBuc
 refreshAll();
 setInterval(() => refreshAll(true), 2000);
 setInterval(() => { if (selectedBucket) loadDetail(selectedBucket, true); }, 4000);
+
+// ===========================================================================
+// Five-process topology / observability + online optimization switch
+// ===========================================================================
+let topoData = null;
+function fmtMs(v, digits = 1) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '–';
+  return (Number(v) >= 100 ? Math.round(Number(v)) : Number(v).toFixed(digits)) + 'ms';
+}
+function latClass(v, limit = 50) {
+  if (v == null) return '';
+  return v <= limit ? 'lat-good' : v <= limit * 2 ? 'lat-warn' : 'lat-bad';
+}
+function stageCell(h, limit) {
+  if (!h || !h.count) return '<span class="muted">–</span>';
+  const cls = limit ? latClass(h.p95_ms, limit) : 'mono';
+  return `<span class="${cls}" title="p95 ${h.p95_ms}ms / peak ${h.max_ms}ms / n=${h.count}">${fmtMs(h.p95_ms)}<span class="muted">/${fmtMs(h.max_ms,0)}</span></span>`;
+}
+function renderTopology(t) {
+  topoData = t;
+  const mode = t.mode || 'baseline';
+  const mb = document.getElementById('modeBtnBaseline');
+  const mo = document.getElementById('modeBtnOptimized');
+  mb.className = 'baseline' + (mode === 'baseline' ? ' active' : '');
+  mo.className = 'optimized' + (mode === 'optimized' ? ' active' : '');
+  mb.style.opacity = mode === 'baseline' ? '1' : '.7';
+  mo.style.opacity = mode === 'optimized' ? '1' : '.7';
+  const pill = document.getElementById('modeState');
+  pill.className = 'mode-pill ' + mode;
+  pill.textContent = mode === 'optimized' ? '● 优化生效中' : '● 基线模式';
+
+  const rows = (t.processes || []).map(p => {
+    const h = p.info?.hist || {};
+    const alive = p.alive;
+    const dot = alive ? '<span class="dot"></span>' : '<span class="dot off"></span>';
+    return `<tr>
+      <td><b>${esc(p.name || p.role)}</b><div class="muted mono" style="font-size:10px">${esc(p.role)} ${p.url ? '· ' + esc(p.url.replace(/^https?:\/\//,'')) : ''}</div></td>
+      <td class="num pid-cell">${p.pid ?? '–'}</td>
+      <td>${dot} ${alive ? '在线' : '不可达'}</td>
+      <td class="num mono">${p.info?.uptime_s ?? '–'}</td>
+      <td class="num mono">${p.info?.inflight ?? '–'}<span class="muted">/${p.info?.inflight_peak ?? '–'}</span></td>
+      <td><span class="mode-pill ${p.opt_mode || 'baseline'}">${esc(p.opt_mode || '?')}</span></td>
+      <td class="num">${stageCell(h.alloc)}</td>
+      <td class="num">${stageCell(h.persist)}</td>
+      <td class="num">${stageCell(h.mqPush)}</td>
+      <td class="num">${stageCell(h.reconcile || h.globalReconcile)}</td>
+      <td class="num">${stageCell(h.health, 50)}</td>
+      <td class="num">${stageCell(h.queryObjects, 50)}</td>
+      <td class="num">${stageCell(h.queryBlocks, 50)}</td>
+    </tr>`;
+  }).join('');
+  document.getElementById('procRows').innerHTML = rows || '<tr><td colspan="13" class="muted">无进程数据</td></tr>';
+
+  const hist = (t.switch_history || []).slice().reverse().slice(0, 6);
+  document.getElementById('switchHistory').innerHTML = hist.length
+    ? hist.map(s => `<div style="margin:2px 0"><span class="mono">${esc(s.at)}</span> · ${s.from} → <b>${s.to}</b> · ${esc(s.source||'')} · PID 稳定=${s.pid_stable ? '是' : '否'} · ${Object.entries(s.fanout||{}).map(([k,v])=>`${k}:${v.ok?'✓':'✗'}`).join(' ')}</div>`).join('')
+    : '<span class="muted">切换记录将显示在这里；切换只翻转运行时开关，五进程 PID 不变、在途请求不报错，撤回后新请求回基线。</span>';
+}
+async function loadTopology(silent) {
+  try {
+    const r = await api('/api/processes');
+    if (r.ok) renderTopology(r.json);
+    else if (!silent) document.getElementById('procRows').innerHTML = `<tr><td colspan="13" class="diff-bad">拓扑加载失败 HTTP ${r.status}</td></tr>`;
+  } catch (e) {
+    document.getElementById('procRows').innerHTML = `<tr><td colspan="13" class="diff-bad">拓扑不可达：${esc(e.message)}</td></tr>`;
+  }
+}
+async function switchMode(mode) {
+  if (topoData && topoData.mode === mode) { toast(`当前已是${mode === 'optimized' ? '优化' : '基线'}模式`, ''); return; }
+  toast(`正在在线切换到${mode === 'optimized' ? '优化模式' : '基线模式'}（不重启进程）…`);
+  const r = await api('/api/optimization/mode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) });
+  if (r.ok && r.json?.ok) {
+    toast(`已切换到${mode === 'optimized' ? '优化' : '基线'}模式 · 五进程 PID 稳定=${r.json.pid_stable}`, r.json.pid_stable ? 'ok' : 'err');
+  } else {
+    toast('模式切换失败: ' + (r.json?.message || r.status), 'err');
+  }
+  await loadTopology();
+  refreshAll(true);
+}
+loadTopology();
+setInterval(() => loadTopology(true), 2000);
+
+// ===========================================================================
+// In-page same-scale benchmark jobs
+// ===========================================================================
+let bmPollTimer = null;
+function bmAppend(msg) {
+  const el = document.getElementById('bmLog');
+  const line = `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+  el.textContent += line;
+  el.scrollTop = el.scrollHeight;
+}
+function setBmBusy(busy) {
+  document.getElementById('bmRunBtn').disabled = busy;
+  document.getElementById('bmCompareBtn').disabled = busy;
+}
+function targetReportHtml(t) {
+  if (!t) return '';
+  const gw = (t.rounds || []).map((r, i) => `第${i + 1}轮 wall <b>${fmtMs(r.wall_ms)}</b> p95 ${fmtMs(r.latency?.p95_ms)} 峰 ${fmtMs(r.latency?.max_ms, 0)}（err=${r.errors}，409=${r.rejected_missing}）`).join('；');
+  const db = (t.db_direct_rounds || []).map(r => `wall <b>${fmtMs(r.wall_ms)}</b> p95 ${fmtMs(r.latency?.p95_ms)} 峰 ${fmtMs(r.latency?.max_ms,0)}（err=${r.errors}）`).join('；');
+  const q = t.query_under_load || {};
+  const qcell = (k) => q[k] ? `<span class="${latClass(q[k].p95_ms,50)}">${fmtMs(q[k].p95_ms)}</span> / 峰 ${fmtMs(q[k].max_ms,0)}` : '–';
+  const rc = t.reconcile || {};
+  const c = t.correctness || {};
+  return `
+  <details class="bench-detail" open>
+    <summary>${t.target === 'old' ? '原库 old-db 桶' : '新分片库 new-db 桶'} · ${esc(t.bucket)} · 种子 ${t.seed?.object_count ?? '?'} 对象（v${t.seed?.from}..${t.seed?.to}）</summary>
+    <div class="bench-grid">
+      <div class="bench-metric"><div class="lab">双网关 64 路混写（主指标，中位轮）</div><div class="val">${fmtMs(t.headline?.gateway_wall_ms)}</div><div class="note">最佳轮 ${fmtMs(t.headline?.gateway_best_ms)} · ${esc(gw)}</div></div>
+      <div class="bench-metric"><div class="lab">直连 DB 桶 64 路混写</div><div class="val">${fmtMs(t.headline?.db_direct_wall_ms)}</div><div class="note">${esc(db)}</div></div>
+      <div class="bench-metric"><div class="lab">写突发下 /health p95/峰</div><div class="val ${latClass(q.health?.p95_ms,50)}">${qcell('health')}</div></div>
+      <div class="bench-metric"><div class="lab">写突发下 对象查询 p95/峰</div><div class="val ${latClass(q.objects?.p95_ms,50)}">${qcell('objects')}</div></div>
+      <div class="bench-metric"><div class="lab">写突发下 块查询 p95/峰</div><div class="val ${latClass(q.blocks?.p95_ms,50)}">${qcell('blocks')}</div></div>
+      <div class="bench-metric"><div class="lab">桶核对 / 8 并发 / 全局核对</div><div class="val" style="font-size:14px">${fmtMs(rc.bucket_ms)} · ${fmtMs(rc.concurrent_8_wall_ms)} · ${fmtMs(rc.global_ms)}</div><div class="note">桶 ok=${rc.bucket_ok} diff=${rc.bucket_diff}；全局 ok=${rc.global_ok} diff=${rc.global_diff}</div></div>
+    </div>
+    <div class="mono" style="font-size:12px;margin:6px 0">正确性：删缺失 409=${c.delete_missing?.rejected_409} 不占号=${c.delete_missing?.no_version_allocated} 不通知=${c.delete_missing?.no_mq_notify}；同号重试同版号=${c.same_request_retry?.same_version} replay=${c.same_request_retry?.replayed}（v=${c.same_request_retry?.first_version}）</div>
+  </details>`;
+}
+function renderBenchReport(rep, title) {
+  const targets = Object.values(rep.targets || {}).map(targetReportHtml).join('');
+  return `<div style="margin-top:12px">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+      <h3 style="margin:0;font-size:15px">${esc(title)}</h3>
+      <span class="mode-pill ${rep.mode}">${esc(rep.mode)}</span>
+      <span class="muted mono" style="font-size:12px">history=${rep.params?.history} concurrency=${rep.params?.concurrency} rounds=${rep.params?.rounds} · 耗时 ${rep.duration_s}s · ${esc(rep.finished_at||'')}</span>
+    </div>
+    ${targets}
+  </div>`;
+}
+function verdictItem(label, value, pass) {
+  return `<div class="verdict-item ${pass ? 'pass' : 'fail'}"><span class="mark">${pass ? '✓ PASS' : '✗ FAIL'}</span><span>${esc(label)}：<b>${esc(value)}</b></span></div>`;
+}
+function renderCompareResult(rep) {
+  const v = rep.verdict || {};
+  const pct = (x) => x === null || x === undefined ? '–' : x + '%';
+  const items = [
+    verdictItem('原库双网关混写降幅 ≥65%', pct(v.write_reduction_old_pct), v.write_reduction_old_pct != null && v.write_reduction_old_pct >= 65),
+    verdictItem('新库双网关混写降幅 ≥65%', pct(v.write_reduction_new_pct), v.write_reduction_new_pct != null && v.write_reduction_new_pct >= 65),
+    verdictItem('原库直连桶混写降幅', pct(v.write_db_reduction_old_pct), v.write_db_reduction_old_pct != null && v.write_db_reduction_old_pct >= 65),
+    verdictItem('新库直连桶混写降幅', pct(v.write_db_reduction_new_pct), v.write_db_reduction_new_pct != null && v.write_db_reduction_new_pct >= 65),
+    verdictItem('桶级核对降幅 ≥70%', pct(v.reconcile_bucket_reduction_pct), v.reconcile_bucket_reduction_pct != null && v.reconcile_bucket_reduction_pct >= 70),
+    verdictItem('全局核对降幅 ≥70%', pct(v.reconcile_global_reduction_pct), v.reconcile_global_reduction_pct != null && v.reconcile_global_reduction_pct >= 70),
+    verdictItem('优化下查询 p95 ≤ 50ms', `${v.query_p95_max_ms_optimized}ms`, v.query_pass_50ms),
+    verdictItem('切换/撤回五进程 PID 不变', String(v.pid_stable), v.pid_stable),
+    verdictItem('切换期在途零报错', `${v.canary_total} 写 / ${v.canary_errors} 错`, v.canary_zero_errors),
+    verdictItem('409/同号重试/引用字节正确', String(v.correctness_ok), v.correctness_ok),
+    verdictItem('两模式核对差额均为 0', String(v.reconcile_clean), v.reconcile_clean),
+  ].join('');
+  return `<div style="margin-top:14px">
+    <div class="report-banner ${v.all_pass ? 'pass' : 'run'}" style="margin-bottom:10px">
+      <span class="big">${v.all_pass ? '✅ 全部性能与正确性验收通过' : '⚠️ 存在未达标项，见下方判定'}</span>
+    </div>
+    <div class="verdict-grid">${items}</div>
+    <div class="mono" style="font-size:12px;margin:6px 0">PID 前：${esc(JSON.stringify(rep.pid_before))}<br>PID 后：${esc(JSON.stringify(rep.pid_after))}</div>
+    <details class="bench-detail"><summary>查看基线实测明细</summary>${renderBenchReport(rep.baseline, '基线 BASELINE')}</details>
+    <details class="bench-detail" open><summary>查看优化实测明细</summary>${renderBenchReport(rep.optimized, '优化 OPTIMIZED')}</details>
+  </div>`;
+}
+async function pollBenchJob(jobId, kind) {
+  clearInterval(bmPollTimer);
+  bmPollTimer = setInterval(async () => {
+    try {
+      const r = await api(`/api/benchmark/jobs/${encodeURIComponent(jobId)}`);
+      const job = r.json;
+      if (!job) return;
+      if (job.progress?.message && job.progress.message !== pollBenchJob._lastMsg) {
+        pollBenchJob._lastMsg = job.progress.message; bmAppend(job.progress.message);
+      }
+      if (job.status === 'done') {
+        clearInterval(bmPollTimer); setBmBusy(false);
+        bmAppend('任务完成。');
+        const el = document.getElementById('bmResult');
+        if (kind === 'compare') { el.innerHTML = renderCompareResult(job.result); toast('对比验证完成', job.result?.verdict?.all_pass ? 'ok' : 'err'); }
+        else { el.innerHTML = renderBenchReport(job.result, `当前模式实测（${job.result?.mode}）`); toast('同规模实测完成', 'ok'); }
+        loadTopology(true); refreshAll(true);
+      } else if (job.status === 'error') {
+        clearInterval(bmPollTimer); setBmBusy(false);
+        bmAppend('任务失败：' + (job.error || 'unknown'));
+        toast('实测任务失败', 'err');
+      }
+    } catch (e) { /* keep polling */ }
+  }, 1000);
+}
+async function runBenchmarkJob(kind) {
+  const history = Number(document.getElementById('bmHistory').value || 4000);
+  const concurrency = Number(document.getElementById('bmConcurrency').value || 64);
+  const rounds = Number(document.getElementById('bmRounds').value || 2);
+  document.getElementById('bmResult').innerHTML = '';
+  document.getElementById('bmLog').textContent = '';
+  pollBenchJob._lastMsg = '';
+  setBmBusy(true);
+  bmAppend(`启动${kind === 'compare' ? '一键对比' : '当前模式实测'}：history=${history} concurrency=${concurrency} rounds=${rounds}`);
+  const path = kind === 'compare' ? '/api/benchmark/compare/start' : '/api/benchmark/start';
+  const r = await api(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ history, concurrency, rounds }) });
+  if (!r.ok || !r.json?.job_id) {
+    setBmBusy(false); bmAppend('启动失败：' + (r.json?.message || r.status)); toast('实测启动失败', 'err'); return;
+  }
+  bmAppend('作业已调度：' + r.json.job_id);
+  pollBenchJob(r.json.job_id, kind);
+}
 </script>
 </body>
 </html>

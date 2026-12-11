@@ -67,15 +67,27 @@ function stateFingerprint(state) {
 
 /**
  * Append-only record log. Every committed mutation is one JSON line.
- * Replaying the lines reconstructs the in-memory state. Appends are
- * serialized through a promise chain so concurrent handlers never interleave
- * writes and each append is fsync-flushed before the operation is acknowledged.
+ * Replaying the lines reconstructs the in-memory state.
+ *
+ * Durability: every appended record is resolved only after its data has been
+ * fsync-flushed to disk (the fd is opened O_APPEND). In baseline mode each
+ * record gets its own write+fsync, serialized through the pump (the original
+ * behaviour). In optimized mode `setGroupCommit(true)` coalesces records
+ * enqueued within a short window into one writev + one fsync group (group
+ * commit): each record is still acknowledged only after the shared fsync, so
+ * "effective write is on disk before it returns" holds while the fsync count
+ * under a 64-way burst drops by the batch factor.
  */
 class DurableLog {
-  constructor(file) {
+  constructor(file, options = {}) {
     this.file = file;
     this.lines = [];
-    this._chain = Promise.resolve();
+    this.groupCommit = !!options.groupCommit;
+    this.groupWindowMs = Number(options.groupWindowMs || process.env.GROUP_COMMIT_WINDOW_MS || 2);
+    this._queue = [];
+    this._pumping = false;
+    this._timer = null;
+    this._closed = false;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (fs.existsSync(file)) {
       const text = fs.readFileSync(file, 'utf8');
@@ -89,36 +101,124 @@ class DurableLog {
         }
       }
     }
-    // Open append handle for durable writes.
+    // Open append handle for durable writes (O_APPEND makes write/writev
+    // land at the end even if several callers interleave).
     this._fd = fs.openSync(file, 'a');
+  }
+
+  setGroupCommit(on) {
+    this.groupCommit = !!on;
+  }
+
+  _writeOne(buf) {
+    return new Promise((resolve, reject) => {
+      fs.write(this._fd, buf, 0, buf.length, null, (err) => (err ? reject(err) : resolve()));
+    });
+  }
+
+  _writev(buffers) {
+    return new Promise((resolve, reject) => {
+      fs.writev(this._fd, buffers, (err) => (err ? reject(err) : resolve()));
+    });
+  }
+
+  _fsync() {
+    return new Promise((resolve, reject) => {
+      fs.fsync(this._fd, (err) => (err ? reject(err) : resolve()));
+    });
   }
 
   append(record) {
     const line = JSON.stringify(record) + '\n';
-    const buf = Buffer.from(line, 'utf8');
-    const job = this._chain.then(
-      () =>
-        new Promise((resolve, reject) => {
-          fs.write(this._fd, buf, 0, buf.length, null, (err) => {
-            if (err) return reject(err);
-            fs.fsync(this._fd, (ferr) => {
-              if (ferr) return reject(ferr);
-              this.lines.push(record);
-              resolve(record);
-            });
-          });
-        })
-    );
-    // Keep the chain alive even if a record fails.
-    this._chain = job.catch(() => {});
-    return job;
+    const job = { record, buf: Buffer.from(line, 'utf8'), resolve: null, reject: null };
+    const promise = new Promise((resolve, reject) => {
+      job.resolve = resolve;
+      job.reject = reject;
+    });
+    this._queue.push(job);
+    this._kick();
+    return promise;
+  }
+
+  _kick() {
+    if (this._closed) return;
+    if (this._pumping || this._timer) return;
+    if (this.groupCommit) {
+      // This timer gates durability promises that callers await, so it must
+      // stay referenced (the long-running servers also hold the loop anyway).
+      this._timer = setTimeout(() => {
+        this._timer = null;
+        this._pumpGroup().catch(() => {});
+      }, this.groupWindowMs);
+    } else {
+      this._pumpLegacy().catch(() => {});
+    }
+  }
+
+  async _pumpLegacy() {
+    if (this._pumping) return;
+    this._pumping = true;
+    try {
+      while (this._queue.length) {
+        const job = this._queue.shift();
+        try {
+          await this._writeOne(job.buf);
+          await this._fsync();
+          this.lines.push(job.record);
+          job.resolve(job.record);
+        } catch (err) {
+          job.reject(err);
+          // Keep pumping remaining records; the failed job is reported.
+        }
+      }
+    } finally {
+      this._pumping = false;
+      if (this._queue.length) this._kick();
+    }
+  }
+
+  async _pumpGroup() {
+    if (this._pumping) return;
+    this._pumping = true;
+    try {
+      // The coalescing window has elapsed; drain every record queued so far.
+      const batch = this._queue.splice(0, this._queue.length);
+      if (batch.length) {
+        try {
+          await this._writev(batch.map((j) => j.buf));
+          await this._fsync();
+          for (const job of batch) {
+            this.lines.push(job.record);
+            job.resolve(job.record);
+          }
+        } catch (err) {
+          // Group write failure: replay the batch through per-record legacy
+          // writes so a writev issue never loses an acknowledgement.
+          for (const job of batch) this._queue.unshift(job);
+          await this._pumpLegacy();
+        }
+      }
+    } finally {
+      this._pumping = false;
+      if (this._queue.length) this._kick();
+    }
   }
 
   records() {
     return this.lines;
   }
 
+  /** Records waiting for their durable commit (observability). */
+  pendingCount() {
+    return this._queue.length;
+  }
+
   close() {
+    this._closed = true;
+    if (this._timer) {
+      clearTimeout(this._timer);
+      this._timer = null;
+    }
     try {
       fs.closeSync(this._fd);
     } catch {
@@ -160,17 +260,11 @@ function blockSizeOf(state, digest, bytes) {
 }
 
 /**
- * Apply one effective event to materialized state.
- * Event: { version, bucket, request_id, op:'put'|'delete', path, digest, bytes }
+ * Apply the materialized-state mutation of one effective event. The event is
+ * assumed to already be recorded in `state.events` and to carry a valid
+ * integer version. This is the shared reducer used by every replay path.
  */
-function applyEvent(state, ev) {
-  if (!ev || !Number.isInteger(ev.version)) throw new Error('BAD_EVENT_VERSION');
-  if (state.events.some((e) => e.version === ev.version)) {
-    throw new Error(`DUPLICATE_VERSION ${ev.version}`);
-  }
-  state.events.push(ev);
-  state.events.sort((a, b) => a.version - b.version);
-
+function mutateEvent(state, ev) {
   if (ev.op === 'put') {
     if (!ev.path || !ev.digest) throw new Error('BAD_PUT');
     const bytes = blockSizeOf(state, ev.digest, ev.bytes);
@@ -205,12 +299,102 @@ function applyEvent(state, ev) {
   return state;
 }
 
-/** Replay an event list (any order) into a fresh state. */
+/**
+ * Apply one effective event to materialized state (baseline path).
+ * Works for events presented in ANY order: each application scans for the
+ * duplicate version and re-sorts the growing event list. Correct but O(n^2)
+ * over a long history — this is the baseline behaviour kept for the
+ * `baseline` optimization mode and for journal replay of arbitrary order.
+ * Event: { version, bucket, request_id, op:'put'|'delete', path, digest, bytes }
+ */
+function applyEvent(state, ev) {
+  if (!ev || !Number.isInteger(ev.version)) throw new Error('BAD_EVENT_VERSION');
+  if (state.events.some((e) => e.version === ev.version)) {
+    throw new Error(`DUPLICATE_VERSION ${ev.version}`);
+  }
+  state.events.push(ev);
+  state.events.sort((a, b) => a.version - b.version);
+  return mutateEvent(state, ev);
+}
+
+/**
+ * Fast ordered apply (optimized mode). Live writes and sorted backfill batches
+ * always present events with strictly increasing versions per bucket, so the
+ * event list is append-only and the duplicate check is O(1) via an index set.
+ * If an out-of-order event is ever encountered it transparently falls back to
+ * the canonical sorting reducer, so correctness never depends on call order.
+ */
+function applyEventOrdered(state, ev) {
+  if (!ev || !Number.isInteger(ev.version)) throw new Error('BAD_EVENT_VERSION');
+  if (!state._vindex) state._vindex = new Set(state.events.map((e) => e.version));
+  if (state._vindex.has(ev.version)) throw new Error(`DUPLICATE_VERSION ${ev.version}`);
+  const last = state.events[state.events.length - 1];
+  if (last && ev.version < last.version) {
+    // Out-of-order arrival: canonical path keeps the invariant, and the
+    // auxiliary index is updated so later O(1) checks stay authoritative.
+    applyEvent(state, ev);
+    if (state._vindex) state._vindex.add(ev.version);
+    return state;
+  }
+  state._vindex.add(ev.version);
+  state.events.push(ev);
+  return mutateEvent(state, ev);
+}
+
+/** Replay an event list (any order) into a fresh state using the baseline reducer. */
 function replayEvents(events) {
   const state = createBucketState();
   const sorted = [...events].sort((a, b) => a.version - b.version);
   for (const ev of sorted) applyEvent(state, ev);
   return state;
+}
+
+/**
+ * Fast version-ordered replay (optimized mode): one sort of the whole history
+ * plus O(n) ordered reduces instead of O(n^2) per-event scans/sorts. The
+ * resulting materialized state is identical to `replayEvents`.
+ */
+function replayEventsFast(events) {
+  const state = createBucketState();
+  const sorted = events.length > 1 ? [...events].sort((a, b) => a.version - b.version) : [...events];
+  for (const ev of sorted) applyEventOrdered(state, ev);
+  return state;
+}
+
+/**
+ * Lightweight object projection (avoids shipping the full event log to
+ * queries). Insertion order follows the materialized object map (overwrites
+ * keep the original key position, deletes remove the key), matching the
+ * historical `/state` object ordering.
+ */
+function bucketObjects(state) {
+  return Object.values(state.objects);
+}
+
+/**
+ * Deterministic same-scale benchmark history: `count` distinct objects under
+ * one bucket, versions [fromVersion, fromVersion+count-1], rotating the four
+ * canonical shared block digests. Used only to construct the "bucket already
+ * full at 4000 changes" starting point for the in-page / CLI same-scale test.
+ */
+function buildBenchSeedEvents(bucket, fromVersion, count) {
+  const digests = ['blk-alpha', 'blk-beta', 'blk-gamma', 'blk-delta'];
+  const sizes = { 'blk-alpha': 1024, 'blk-beta': 2048, 'blk-gamma': 4096, 'blk-delta': 512 };
+  const events = [];
+  for (let i = 0; i < count; i += 1) {
+    const digest = digests[i % digests.length];
+    events.push({
+      version: fromVersion + i,
+      bucket,
+      request_id: `bench-seed-${bucket}-${fromVersion + i}`,
+      op: 'put',
+      path: `/bench/${bucket}/obj-${String(i).padStart(6, '0')}.dat`,
+      digest,
+      bytes: sizes[digest],
+      benchmark_seed: true,
+    });
+  }
+  return events;
 }
 
 /** Aggregate dashboard stats for a bucket state. */
@@ -371,7 +555,12 @@ module.exports = {
   DurableLog,
   createBucketState,
   applyEvent,
+  applyEventOrdered,
+  mutateEvent,
   replayEvents,
+  replayEventsFast,
+  bucketObjects,
+  buildBenchSeedEvents,
   bucketStats,
   normalizeWrite,
   httpError,

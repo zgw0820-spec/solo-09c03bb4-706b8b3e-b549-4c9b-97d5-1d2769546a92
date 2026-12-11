@@ -16,23 +16,34 @@ const { URL } = require('url');
 const path = require('path');
 const fs = require('fs');
 const core = require('../lib/core');
+const { runtime, instrumentRequest, handleInternalControl, startModeSync } = require('../lib/runtime');
 
 const { DurableLog, sendJson, readJson, makeLogger, nowIso } = core;
+
+runtime.role = 'mq';
+runtime.serviceName = process.env.SERVICE_NAME || 'gsb-mq';
 
 const log = makeLogger('mq');
 const PORT = Number(process.env.PORT || 9200);
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || '/data';
+const OLDDB_URL = (process.env.OLDDB_URL || '').replace(/\/$/, '');
 
 class MessageQueue {
   constructor(dataDir) {
     fs.mkdirSync(dataDir, { recursive: true });
-    this.journal = new DurableLog(path.join(dataDir, 'messages.jsonl'));
+    this.journal = new DurableLog(path.join(dataDir, 'messages.jsonl'), {
+      groupCommit: runtime.optMode === 'optimized',
+    });
     this.byVersion = new Map(); // version -> message
     this.subscribers = new Set(); // SSE response objects
     for (const rec of this.journal.records()) {
       if (rec.t === 'message' && rec.message) this.index(rec.message, false);
+      else if (rec.t === 'message-bulk' && Array.isArray(rec.messages)) {
+        for (const msg of rec.messages) this.index(msg, false);
+      }
     }
+    runtime.onModeChange((mode) => this.journal.setGroupCommit(mode === 'optimized'));
     log.info('mq replayed', { messages: this.byVersion.size });
   }
 
@@ -58,6 +69,31 @@ class MessageQueue {
     await this.journal.append(record);
     this.index(msg, true);
     return { duplicate: false, message: msg, stored: this.byVersion.size };
+  }
+
+  /**
+   * Bulk publish for benchmark history seeding (and fast resync): one durable
+   * journal record for the whole batch, versions still deduplicated by the
+   * global version key.
+   */
+  async bulkPublish(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    const fresh = [];
+    let duplicate = 0;
+    for (const msg of list) {
+      if (!msg || !Number.isInteger(msg.version)) {
+        const err = new Error('message.version must be an integer');
+        err.status = 400; err.code = 'BAD_MESSAGE';
+        throw err;
+      }
+      if (this.byVersion.has(msg.version)) { duplicate += 1; continue; }
+      fresh.push(msg);
+    }
+    if (fresh.length) {
+      await this.journal.append({ t: 'message-bulk', received_at: nowIso(), messages: fresh });
+      for (const msg of fresh) this.index(msg, true);
+    }
+    return { accepted: fresh.length, duplicate, stored: this.byVersion.size };
   }
 
   list({ bucket, after = 0, limit = 500 } = {}) {
@@ -103,20 +139,38 @@ class MessageQueue {
 }
 
 const mq = new MessageQueue(DATA_DIR);
+if (OLDDB_URL) startModeSync(OLDDB_URL);
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
+  instrumentRequest(req, res);
   if (req.method === 'OPTIONS') return sendJson(res, 204, {});
 
   try {
+    if (await handleInternalControl(req, res, p)) return;
+
     if (p === '/health' && req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, service: 'mq', stored: mq.byVersion.size, ts: nowIso() });
+      return sendJson(res, 200, {
+        ok: true, service: 'mq', role: 'mq', pid: process.pid,
+        opt_mode: runtime.optMode, stored: mq.byVersion.size,
+        inflight: runtime.inflight, ts: nowIso(),
+      });
     }
 
     if (p === '/publish' && req.method === 'POST') {
       const body = await readJson(req, 8 * 1024 * 1024);
+      const t0 = performance.now();
       const r = await mq.publish(body);
+      runtime.hist.mqPush.observe(performance.now() - t0);
+      return sendJson(res, 200, r);
+    }
+
+    if (p === '/bulk-publish' && req.method === 'POST') {
+      const body = await readJson(req, 64 * 1024 * 1024);
+      const t0 = performance.now();
+      const r = await mq.bulkPublish(body.messages || []);
+      runtime.hist.mqPush.observe(performance.now() - t0);
       return sendJson(res, 200, r);
     }
 

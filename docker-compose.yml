@@ -23,8 +23,11 @@ services:
       NEWDB_URL: http://new-db:9102
       MQ_URL: http://mq:9200
       GATEWAY_ID: old
+      SERVICE_ROLE: old-db
+      SERVICE_NAME: gsb-old-db
       PORT: "9101"
       DATA_DIR: /data
+      GROUP_COMMIT_WINDOW_MS: "2"
     ports:
       - "${OLDDB_PORT:-9101}:9101"
     volumes:
@@ -49,9 +52,12 @@ services:
       OLDDB_URL: http://old-db:9101
       NEWDB_URL: http://new-db:9102
       MQ_URL: http://mq:9200
+      SERVICE_ROLE: new-db
+      SERVICE_NAME: gsb-new-db
       PORT: "9102"
       DATA_DIR: /data
       SHARD_COUNT: "4"
+      GROUP_COMMIT_WINDOW_MS: "2"
     ports:
       - "${NEWDB_PORT:-9102}:9102"
     volumes:
@@ -75,6 +81,10 @@ services:
     environment:
       PORT: "9200"
       DATA_DIR: /data
+      OLDDB_URL: http://old-db:9101
+      SERVICE_ROLE: mq
+      SERVICE_NAME: gsb-mq
+      GROUP_COMMIT_WINDOW_MS: "2"
     ports:
       - "${MQ_PORT:-9200}:9200"
     volumes:
@@ -100,6 +110,8 @@ services:
       NEWDB_URL: http://new-db:9102
       MQ_URL: http://mq:9200
       GATEWAY_ID: a
+      SERVICE_ROLE: gateway-a
+      SERVICE_NAME: gsb-gateway-a
       PORT: "8080"
       PEER_URL: http://gateway-b:8080
       WEB_DIR: /app/web
@@ -134,6 +146,8 @@ services:
       NEWDB_URL: http://new-db:9102
       MQ_URL: http://mq:9200
       GATEWAY_ID: b
+      SERVICE_ROLE: gateway-b
+      SERVICE_NAME: gsb-gateway-b
       PORT: "8080"
       PEER_URL: http://gateway-a:8080
       WEB_DIR: /app/web
